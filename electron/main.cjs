@@ -1040,7 +1040,7 @@ const media = new MediaManager({ app, helper, getSettings: S, emit: (what) => { 
 function clipDone(r, why) {
   send('clip:saved', { ...r, why });
   if (r.ok) {
-    try { new Notification({ title: 'Clip saved', body: `${why} · ${path.basename(r.path)}`, silent: true, icon: path.join(__dirname, '..', 'assets', 'icon.png') }).show(); } catch {}
+    try { new Notification({ title: r.audioOnly ? 'Clip saved (audio only)' : 'Clip saved', body: r.audioOnly ? (r.note || 'Screen capture was down — saved audio only') : `${why} · ${path.basename(r.path)}`, silent: true, icon: path.join(__dirname, '..', 'assets', 'icon.png') }).show(); } catch {}
   }
 }
 ipcMain.handle('clip:save', async () => { const r = await media.saveClip('button'); clipDone(r, 'Saved from the app'); return r; });

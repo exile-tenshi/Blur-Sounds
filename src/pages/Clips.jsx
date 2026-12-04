@@ -41,11 +41,11 @@ export default function Clips({ settings, update }) {
             <button className="primary-btn big" disabled={!c.enabled || saving} onClick={async () => { setSaving(true); const r = await window.bsp.invoke('clip:save'); setSaving(false); setLast(r); setRefresh((x) => x + 1); }}><Icon.clip size={16} />{saving ? 'Saving…' : 'Save clip now'}</button>
             <button className="ghost-btn" onClick={() => window.bsp.invoke('clip:openDir', 'clips')}><Icon.folder size={14} />Open clips folder</button>
           </div>
-          {last && <p className={`hint ${last.ok ? '' : 'warn-text'}`}>{last.ok ? `Saved ${last.path.split(/[\\/]/).pop()}${last.why ? ` — ${last.why}` : ''}${last.audio ? ` · desktop ${last.audio.deskDb} dB, mic ${last.audio.micDb} dB` : ''}${last.note ? ` (${last.note})` : ''}` : `Clip failed: ${last.error}`}</p>}
+          {last && <p className={`hint ${last.ok && !last.audioOnly ? '' : 'warn-text'}`}>{last.ok ? `Saved ${last.path.split(/[\\/]/).pop()}${last.why ? ` — ${last.why}` : ''}${last.audio ? ` · desktop ${last.audio.deskDb} dB, mic ${last.audio.micDb} dB` : ''}${last.note ? ` (${last.note})` : ''}` : `Clip failed: ${last.error}`}</p>}
         </div>
         <div className="hero-status">
           <Stat label="Replay buffer" value={c.enabled ? `${Math.round(buffered)}s / ${c.seconds}s` : 'Off'} ok={c.enabled && buffered > 0} bar={c.enabled ? buffered / c.seconds : 0} />
-          <Stat label="Screen capture" value={!c.enabled || !c.video.enabled ? 'Off' : med.videoRing ? `Recording · display ${c.video.display + 1}` : med.ffmpeg ? (med.ringError || 'Starting…') : 'ffmpeg not found'} ok={med.videoRing} warn={c.video.enabled && c.enabled && !med.videoRing} />
+          <Stat label="Screen capture" value={!c.enabled || !c.video.enabled ? 'Off' : med.videoRing ? `Recording · ${(med.displays && med.displays[c.video.display]?.label) || ('display ' + (c.video.display + 1))} · ${(med.capture || 'dda')}` : med.ffmpeg ? ((med.ringError || 'Starting…') + (med.retrying ? ' · retrying…' : '')) : 'ffmpeg not found'} ok={med.videoRing} warn={c.video.enabled && c.enabled && !med.videoRing} />
           <Stat label="Voice trigger" value={vState === 'listening' ? 'Listening (offline)' : vState === 'error' ? voice.error : vState === 'loading' ? 'Loading speech model…' : 'Off'} ok={vState === 'listening'} warn={vState === 'error'} pulse={vState === 'listening'} />
           {voice.heard && <div className="heard">Last heard: <i>“{voice.heard}”</i></div>}
         </div>
@@ -64,7 +64,7 @@ export default function Clips({ settings, update }) {
             <input className="text-input" value={phrase} onChange={(e) => setPhrase(e.target.value)} onBlur={() => phrase.trim() && phrase !== c.voice.phrase && update(['clips', 'voice', 'phrase'], phrase.trim().toLowerCase())} onKeyDown={(e) => e.key === 'Enter' && e.target.blur()} style={{ width: 130 }} /></div></div>
         <div className="set"><span className="eyebrow">Video</span>
           <div className="row-gap"><Toggle small on={c.video.enabled} onChange={(v) => update(['clips', 'video', 'enabled'], v)} />
-            <Select value={String(c.video.display)} onChange={(v) => update(['clips', 'video', 'display'], Number(v || 0))} options={[0, 1, 2].map((i) => ({ value: String(i), label: `Display ${i + 1}` }))} />
+            <Select value={String(c.video.display)} onChange={(v) => update(['clips', 'video', 'display'], Number(v || 0))} options={(med.displays && med.displays.length ? med.displays : [0, 1, 2].map((i) => ({ index: i, label: `Display ${i + 1}` }))).map((d) => ({ value: String(d.index), label: d.label }))} />
             <Select value={String(c.video.fps)} onChange={(v) => update(['clips', 'video', 'fps'], Number(v || 60))} options={[30, 60].map((i) => ({ value: String(i), label: `${i} fps` }))} /></div></div>
         <div className="set"><span className="eyebrow">Audio</span>
           <div className="row-gap"><Toggle small on={c.includeMic} onChange={(v) => update(['clips', 'includeMic'], v)} label="My mic" /><Toggle small on={c.sound} onChange={(v) => update(['clips', 'sound'], v)} label="Saved sound" /></div></div>

@@ -26,6 +26,15 @@ function parseDuration(stderr) {
 const safeName = (s) => String(s).replace(/[<>:"/\\|?*\x00-\x1f]/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'clip';
 const stamp = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}-${String(d.getMinutes()).padStart(2, '0')}-${String(d.getSeconds()).padStart(2, '0')}`;
 
+const METHODS = [
+  { cap: 'dda', enc: 'h264_amf' },
+  { cap: 'dda', enc: 'libx264' },
+  { cap: 'gdigrab', enc: 'h264_amf' },
+  { cap: 'gdigrab', enc: 'libx264' },
+];
+const isEncoderErr = (err) => /amf|encoder|libx264|codec|invalid argument/i.test(err || '');
+const isCaptureErr = (err) => /ddagrab|gdigrab|dxgi|duplicat|desktop|output_idx|access is denied|device (lost|removed)|can't grab|failed to (init|create|open)|no such device/i.test(err || '');
+
 class MediaManager {
   constructor({ app, helper, getSettings, emit }) {
     this.app = app; this.helper = helper; this.S = getSettings; this.emit = emit;
@@ -33,11 +42,38 @@ class MediaManager {
     this.ringDir = path.join(os.tmpdir(), 'BlurSoundsPro-ring');
     this.ring = null; this.ringStartedAt = 0; this.ringError = '';
     this.saving = false; this.lastClip = null;
-    this.rec = null; this.encoder = 'h264_amf';
+    this.rec = null; this.methodIdx = 0;
+    this.encoder = METHODS[0].enc;
+    this.capture = METHODS[0].cap;
+    this._restartTo = null; this._watch = null; this._failStreak = 0;
   }
   clipsDir() { const d = this.S().clips.folder || path.join(this.app.getPath('videos'), 'Blur Sounds Pro', 'Clips'); fs.mkdirSync(d, { recursive: true }); return d; }
   recDir() { const d = this.S().record.folder || path.join(this.app.getPath('videos'), 'Blur Sounds Pro', 'Recordings'); fs.mkdirSync(d, { recursive: true }); return d; }
   thumbsDir(dir) { const d = path.join(dir, '.thumbs'); fs.mkdirSync(d, { recursive: true }); return d; }
+  log(msg) {
+    try {
+      const f = path.join(this.app.getPath('userData'), 'logs', 'clips.log');
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.appendFileSync(f, `[${new Date().toISOString()}] ${msg}\n`);
+    } catch {}
+  }
+  displays() {
+    try {
+      const { screen } = require('electron');
+      const all = screen.getAllDisplays() || [];
+      const primary = screen.getPrimaryDisplay();
+      const rest = all.filter((d) => d.id !== primary.id).sort((a, b) => a.bounds.x - b.bounds.x || a.bounds.y - b.bounds.y);
+      return [primary, ...rest].map((d, i) => {
+        const b = d.bounds, sf = d.scaleFactor || 1;
+        return { index: i, id: d.id, primary: d.id === primary.id, x: Math.round(b.x * sf), y: Math.round(b.y * sf), w: Math.round(b.width * sf), h: Math.round(b.height * sf), label: `Display ${i + 1} · ${Math.round(b.width * sf)}×${Math.round(b.height * sf)}${d.id === primary.id ? ' (main)' : ''}` };
+      });
+    } catch { return []; }
+  }
+  displayInfo(i) {
+    const list = this.displays();
+    const d = list[i] || list[0];
+    return d || { index: i | 0, x: 0, y: 0, w: 1920, h: 1080, label: `Display ${(i | 0) + 1}` };
+  }
 
   status() {
     return {
@@ -46,38 +82,98 @@ class MediaManager {
       saving: this.saving, lastClip: this.lastClip,
       recording: this.rec ? { startedAt: this.rec.startedAt, video: !!this.rec.proc, path: this.rec.out } : null,
       clipsDir: this.clipsDir(), recDir: this.recDir(),
+      capture: this.capture, encoder: this.encoder, displays: this.displays(), retrying: !this.ring && !!this._restartTo,
     };
   }
 
-  videoArgs(fps, mbps, display) {
-    return ['-f', 'lavfi', '-i', `ddagrab=output_idx=${display | 0}:framerate=${fps | 0},hwdownload,format=bgra`, '-pix_fmt', 'nv12',
-      '-c:v', this.encoder, ...(this.encoder === 'h264_amf' ? ['-usage', 'transcoding', '-quality', 'speed', '-rc', 'cbr'] : ['-preset', 'veryfast', '-tune', 'zerolatency']),
-      '-b:v', `${mbps | 0}M`, '-g', String(fps | 0)];
+  videoArgs(fps, mbps, display, cap = this.capture, enc = this.encoder) {
+    const mon = this.displayInfo(display | 0);
+    const encArgs = enc === 'h264_amf'
+      ? ['-c:v', 'h264_amf', '-usage', 'transcoding', '-quality', 'speed', '-rc', 'cbr']
+      : ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency'];
+    const tail = ['-pix_fmt', 'nv12', ...encArgs, '-b:v', `${mbps | 0}M`, '-g', String(fps | 0)];
+    if (cap === 'gdigrab') {
+      const w = mon.w - (mon.w % 2), h = mon.h - (mon.h % 2);
+      return ['-f', 'gdigrab', '-framerate', String(fps | 0), '-offset_x', String(mon.x), '-offset_y', String(mon.y), '-video_size', `${w}x${h}`, '-i', 'desktop', ...tail];
+    }
+    return ['-f', 'lavfi', '-i', `ddagrab=output_idx=${display | 0}:framerate=${fps | 0},hwdownload,format=bgra`, ...tail];
   }
+  methodLabel(idx = this.methodIdx) { const m = METHODS[idx] || METHODS[0]; return `${m.cap}/${m.enc}`; }
 
   // ---------- rolling video buffer ----------
+  ensureWatch() {
+    if (this._watch) return;
+    this._watch = setInterval(() => {
+      try { this.checkStale(); this.syncRing(); } catch {}
+    }, 4000);
+  }
+  newestSegAge() {
+    try {
+      const files = fs.readdirSync(this.ringDir).filter((f) => f.endsWith('.ts'));
+      if (!files.length) return Infinity;
+      return Date.now() - Math.max(...files.map((f) => fs.statSync(path.join(this.ringDir, f)).mtimeMs));
+    } catch { return Infinity; }
+  }
+  checkStale() {
+    if (!this.ring) return;
+    if (Date.now() - this.ringStartedAt < 10000) return;
+    const age = this.newestSegAge();
+    if (age > 8000) {
+      this.log(`ring stale (${Math.round(age / 1000)}s since last segment) with ${this.methodLabel()}; restarting`);
+      this.stopRing();
+      this.ringError = `screen capture stalled (${this.methodLabel()})`;
+      this.advanceMethod('stale buffer');
+      this.scheduleRestart(1000);
+      this.emit();
+    } else if (this._failStreak) {
+      this._failStreak = 0;
+      this.log(`ring healthy with ${this.methodLabel()}`);
+    }
+  }
+  advanceMethod(why) {
+    const cur = METHODS[this.methodIdx] || METHODS[0];
+    if (isEncoderErr(why) && !isCaptureErr(why) && cur.enc === 'h264_amf') this.methodIdx = Math.min(this.methodIdx + 1, METHODS.length - 1);
+    else if (cur.cap === 'dda') this.methodIdx = METHODS.findIndex((m) => m.cap === 'gdigrab') || 2;
+    else this.methodIdx = (this.methodIdx + 1) % METHODS.length;
+    const m = METHODS[this.methodIdx];
+    this.capture = m.cap; this.encoder = m.enc;
+    this.log(`next capture method: ${this.methodLabel()} (${String(why).slice(0, 240)})`);
+  }
+  scheduleRestart(delay) {
+    if (this._restartTo) return;
+    this._restartTo = setTimeout(() => { this._restartTo = null; this.syncRing(); }, delay);
+  }
   syncRing() {
+    this.ensureWatch();
     const c = this.S().clips;
     const want = c.enabled && c.video.enabled && !!this.ffmpeg;
     const sig = JSON.stringify([c.video, c.seconds]);
     if (this.ring && (!want || this.ring.sig !== sig)) this.stopRing();
-    if (want && !this.ring) this.startRing(sig);
+    if (want && !this.ring && !this._restartTo) this.startRing(sig);
   }
   startRing(sig) {
     const c = this.S().clips;
+    const m = METHODS[this.methodIdx] || METHODS[0];
+    this.capture = m.cap; this.encoder = m.enc;
     try { fs.rmSync(this.ringDir, { recursive: true, force: true }); } catch {}
     fs.mkdirSync(this.ringDir, { recursive: true });
     const wrap = Math.ceil((c.seconds + 6) / 2) + 2;
-    const args = ['-hide_banner', '-loglevel', 'error', '-y', ...this.videoArgs(c.video.fps, c.video.bitrateMbps, c.video.display),
+    const args = ['-hide_banner', '-loglevel', 'error', '-y', ...this.videoArgs(c.video.fps, c.video.bitrateMbps, c.video.display, m.cap, m.enc),
       '-f', 'segment', '-segment_time', '2', '-segment_wrap', String(wrap), '-reset_timestamps', '1', path.join(this.ringDir, 'seg%03d.ts')];
+    this.log(`start ring ${this.methodLabel()} display ${c.video.display} ${c.video.fps}fps`);
     const p = spawn(this.ffmpeg, args, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
     let err = '';
     p.stderr.on('data', (d) => { err += d; if (err.length > 4000) err = err.slice(-4000); });
     p.on('exit', (code) => {
       if (this.ring && this.ring.proc === p) {
-        this.ring = null; this.ringError = `screen capture stopped (${code}) ${err.trim().split('\n').pop() || ''}`;
-        if (this.encoder === 'h264_amf' && /amf|encoder/i.test(err)) { this.encoder = 'libx264'; }
-        if ((this.ringRestarts = (this.ringRestarts || 0) + 1) < 6) setTimeout(() => this.syncRing(), 3000);
+        this.ring = null;
+        const tail = (err.trim().split('\n').pop() || '').trim();
+        this.ringError = `screen capture stopped (${code}) ${this.methodLabel()}${tail ? `: ${tail}` : ''}`;
+        this.log(this.ringError);
+        this._failStreak = (this._failStreak || 0) + 1;
+        this.advanceMethod(tail || this.ringError);
+        const delay = Math.min(30000, 2000 * Math.pow(1.6, Math.min(this._failStreak - 1, 8)));
+        this.scheduleRestart(delay);
         this.emit();
       }
     });
@@ -103,10 +199,9 @@ class MediaManager {
       const audioIn = (ss) => tracks.flatMap(([f]) => ['-ss', ss, '-i', f]);
       const audioMap = (first) => tracks.flatMap(([, title], i) => ['-map', `${first + i}:a`, `-metadata:s:a:${i}`, `title=${title}`, ...(i === 0 ? ['-disposition:a:0', 'default'] : [`-disposition:a:${i}`, '0'])]);
       let out;
-      if (this.ring && this.ffmpeg) {
-        const segs = fs.readdirSync(this.ringDir).filter((f) => f.endsWith('.ts')).map((f) => ({ f: path.join(this.ringDir, f), t: fs.statSync(path.join(this.ringDir, f)).mtimeMs }))
-          .filter((x) => x.t > T - (N + 8) * 1000).sort((x, y) => x.t - y.t).map((x) => x.f);
-        if (!segs.length) throw new Error('video buffer is empty');
+      const segs = (this.ring && this.ffmpeg) ? fs.readdirSync(this.ringDir).filter((f) => f.endsWith('.ts')).map((f) => ({ f: path.join(this.ringDir, f), t: fs.statSync(path.join(this.ringDir, f)).mtimeMs }))
+        .filter((x) => x.t > T - (N + 8) * 1000).sort((x, y) => x.t - y.t).map((x) => x.f) : [];
+      if (segs.length && this.ffmpeg) {
         // Segments restart their timestamps (-reset_timestamps), so join them with the concat demuxer,
         // which re-times each file. Copy first: the newest segment is still being written.
         const list = segs.map((s, i) => { const d = path.join(tmp, `s${String(i).padStart(3, '0')}.ts`); fs.copyFileSync(s, d); return `file '${d.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`; });
@@ -126,7 +221,11 @@ class MediaManager {
         const r = await run(this.ffmpeg, args);
         if (r.code !== 0) throw new Error('mux failed: ' + r.stderr.split('\n').slice(-3).join(' '));
       } else {
-        if (!A) throw new Error(a.error || 'audio buffer empty');
+        if (c.video.enabled) {
+          this.log(`saveClip audio-only: ring=${!!this.ring} segs=${segs.length} err=${this.ringError || 'none'}`);
+          if (!this.ring) { this.syncRing(); }
+        }
+        if (!A) throw new Error(a.error || (c.video.enabled ? (this.ringError || 'video buffer is empty') : 'audio buffer empty'));
         out = path.join(dir, `${base}.m4a`);
         if (this.ffmpeg) {
           const r = await run(this.ffmpeg, ['-hide_banner', '-y', ...audioIn(Math.max(0, A - N).toFixed(3)), ...audioMap(0), '-c:a', 'aac', '-b:a', '192k', out]);
@@ -135,9 +234,12 @@ class MediaManager {
       }
       await this.thumb(out);
       const audio = a.ok ? { deskDb: a.result.deskDb, micDb: a.result.micDb, using: a.result.using } : null;
-      this.lastClip = { path: out, at: T, reason, audio };
-      const note = audio && audio.deskDb < -70 ? 'desktop audio was silent — check Clips → Audio source' : undefined;
-      return { ok: true, path: out, reason, audio, note };
+      const audioOnly = /\.(m4a|wav)$/i.test(out) && c.video.enabled;
+      const note = audioOnly
+        ? `Audio only — screen capture was down${this.ringError ? ` (${this.ringError})` : ''}. It will keep retrying (Desktop Duplication, then GDI).`
+        : (audio && audio.deskDb < -70 ? 'desktop audio was silent — check Clips → Audio source' : undefined);
+      this.lastClip = { path: out, at: T, reason, audio, audioOnly };
+      return { ok: true, path: out, reason, audio, note, audioOnly };
     } catch (e) {
       return { ok: false, error: e.message };
     } finally {
@@ -202,15 +304,32 @@ class MediaManager {
     if (!a.ok) { this.rec = null; this.emit('recConfig'); return { ok: false, error: a.error }; }
     if (r.video && this.ffmpeg) {
       const c = this.S().clips.video; const vfile = path.join(tmp, 'video.mkv');
-      const p = spawn(this.ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', ...this.videoArgs(c.fps, Math.max(c.bitrateMbps, 20), c.display), vfile], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
-      p.stderr.on('data', () => {});
-      this.rec.proc = p; this.rec.vfile = vfile;
+      this.startRecVideo(c, vfile, 0);
     }
     this.emit();
     return { ok: true };
   }
+  startRecVideo(c, vfile, idx) {
+    if (!this.rec) return;
+    const m = METHODS[idx] || METHODS[0];
+    const p = spawn(this.ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', ...this.videoArgs(c.fps, Math.max(c.bitrateMbps, 20), c.display, m.cap, m.enc), vfile], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+    let err = '';
+    p.stderr.on('data', (d) => { err += d; if (err.length > 4000) err = err.slice(-4000); });
+    p.on('exit', (code) => {
+      if (!this.rec || this.rec.proc !== p) return;
+      this.log(`rec video stopped (${code}) ${m.cap}/${m.enc} ${err.trim().split('\n').pop() || ''}`);
+      this.rec.proc = null;
+      if (idx + 1 < METHODS.length && this.rec && !this.rec.stopping) {
+        this.startRecVideo(c, vfile, idx + 1);
+      }
+    });
+    this.rec.proc = p; this.rec.vfile = vfile;
+    this.capture = m.cap; this.encoder = m.enc;
+    this.log(`rec video start ${m.cap}/${m.enc}`);
+  }
   async recStop() {
     const rec = this.rec; if (!rec) return { ok: false, error: 'not recording' };
+    rec.stopping = true;
     let vDone = Promise.resolve();
     if (rec.proc) { vDone = new Promise((res) => rec.proc.on('exit', res)); try { rec.proc.stdin.write('q'); } catch {} setTimeout(() => { try { rec.proc.kill(); } catch {} }, 8000); }
     const a = await this.helper.call('recStop');
@@ -218,7 +337,7 @@ class MediaManager {
     this.rec = null; this.emit('recConfig');
     try {
       const A = a.ok ? a.result.seconds : 0; let out;
-      if (rec.vfile && fs.existsSync(rec.vfile)) {
+      if (rec.vfile && fs.existsSync(rec.vfile) && fs.statSync(rec.vfile).size > 0) {
         const Dv = parseDuration((await run(this.ffmpeg, ['-hide_banner', '-i', rec.vfile])).stderr);
         out = rec.base + '.mp4';
         const args = ['-hide_banner', '-y', '-i', rec.vfile];
@@ -229,13 +348,18 @@ class MediaManager {
       } else if (this.ffmpeg) {
         out = rec.base + '.m4a';
         await run(this.ffmpeg, ['-hide_banner', '-y', '-i', rec.wav, '-c:a', 'aac', '-b:a', '256k', out], 600000);
+        return { ok: true, path: out, audioOnly: true, note: 'Saved audio only — screen capture failed during this recording.' };
       } else { out = rec.base + '.wav'; fs.copyFileSync(rec.wav, out); }
       await this.thumb(out);
       return { ok: true, path: out };
     } catch (e) { return { ok: false, error: e.message }; }
     finally { try { fs.rmSync(rec.tmp, { recursive: true, force: true }); } catch {} this.emit(); }
   }
-  shutdown() { this.stopRing(); if (this.rec && this.rec.proc) { try { this.rec.proc.kill(); } catch {} } }
+  shutdown() {
+    if (this._watch) { clearInterval(this._watch); this._watch = null; }
+    if (this._restartTo) { clearTimeout(this._restartTo); this._restartTo = null; }
+    this.stopRing(); if (this.rec && this.rec.proc) { try { this.rec.proc.kill(); } catch {} }
+  }
 }
 
 module.exports = { MediaManager, findFfmpeg };
