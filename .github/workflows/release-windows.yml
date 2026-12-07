@@ -1,0 +1,129 @@
+# Builds the Windows zip the in-app updater installs, and uploads it as a DRAFT
+# GitHub release. Drafts are not "latest", so the auto-updater does not deliver them
+# until someone publishes the release.
+#
+# Asset names and layout match the 2.6.7 release:
+#   BlurSoundsPro-<version>-win-x64.zip
+#   BlurSoundsPro-<version>-win-x64.zip.sha256   ("<sha256>  <filename>\n")
+# The zip is the contents of electron-builder's win-unpacked directory, so
+# BlurSoundsPro.exe and resources/app.asar sit at the archive root.
+name: Draft Windows release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      # Keep the Rust build off the DeepFilterNet source tree (that path is very long).
+      CARGO_TARGET_DIR: ${{ github.workspace }}\.cargo-target
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: MinGW gcc for RNNoise, SpeexDSP, and the Rust gnu toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+          path-type: inherit
+
+      - name: Rust (x86_64-pc-windows-gnu) for df.dll
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: python3 on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command python3 -ErrorAction SilentlyContinue)) {
+            $py = (Get-Command python).Source
+            $shim = Join-Path $env:RUNNER_TEMP 'python3-shim'
+            New-Item -ItemType Directory -Force -Path $shim | Out-Null
+            Set-Content -Path (Join-Path $shim 'python3.cmd') -Value "@`"$py`" %*"
+            Add-Content -Path $env:GITHUB_PATH -Value $shim
+            $env:PATH = "$shim;$env:PATH"
+          }
+          python3 --version
+          gcc --version
+          cargo --version
+          dotnet --list-sdks
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Full Windows build
+        run: npm run build
+
+      - name: Check updater layout
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $zip = "release/BlurSoundsPro-$ver-win-x64.zip"
+          $sha = "$zip.sha256"
+          if (-not (Test-Path $zip)) { throw "missing $zip" }
+          if (-not (Test-Path $sha)) { throw "missing $sha" }
+          $text = Get-Content -Raw $sha
+          if ($text -notmatch "^[a-f0-9]{64}  BlurSoundsPro-$ver-win-x64\.zip\r?\n$") {
+            throw "sha256 file is not the 2.6.7 format: [$text]"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          try {
+            $names = New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($entry in $archive.Entries) { [void]$names.Add(($entry.FullName -replace '\\','/')) }
+            $need = @(
+              'BlurSoundsPro.exe',
+              'resources/app.asar',
+              'resources/helper/BspAudioHelper.exe',
+              'resources/helper/rnnoise.dll',
+              'resources/helper/df.dll',
+              'resources/helper/speexdsp.dll',
+              'resources/helper/libvosk.dll',
+              'resources/helper/onnxruntime.dll',
+              'resources/helper/DirectML.dll',
+              'resources/models/deepfilter/DeepFilterNet3_onnx.tar.gz',
+              'resources/ffmpeg/ffmpeg.exe'
+            )
+            $missing = $need | Where-Object { -not $names.Contains($_) }
+            Write-Host "zip entries $($archive.Entries.Count)"
+            if ($missing) { $missing | Write-Host; throw 'zip is missing paths the updater requires' }
+            Write-Host 'updater layout ok'
+          } finally { $archive.Dispose() }
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $notes = @(
+            "## Blur Sounds Pro $ver"
+            ''
+            '**Security update.** This is a draft. The in-app updater only sees published releases, so nothing is delivered until this draft is published.'
+            ''
+            '- Electron 45.6.1 (was 33.4.11 in 2.6.7).'
+            '- Renderer sandbox is on. Context isolation stays on and Node integration stays off.'
+            "- Same zip layout as 2.6.7: BlurSoundsPro.exe and resources/app.asar at the root of BlurSoundsPro-$ver-win-x64.zip, plus BlurSoundsPro-$ver-win-x64.zip.sha256."
+            ''
+            'Built on GitHub Actions (windows-latest) with ``npm run build``.'
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -Path $notesFile -Value $notes -Encoding utf8NoBOM
+          gh release create "v$ver" `
+            "release/BlurSoundsPro-$ver-win-x64.zip" `
+            "release/BlurSoundsPro-$ver-win-x64.zip.sha256" `
+            --draft `
+            --target $env:GITHUB_SHA `
+            --title "Blur Sounds Pro $ver" `
+            --notes-file $notesFile
