@@ -4,7 +4,7 @@
 #
 # Asset names and layout match the 2.6.7 release:
 #   BlurSoundsPro-<version>-win-x64.zip
-#   BlurSoundsPro-<version>-win-x64.zip.sha256   ("<sha256>  <filename>\n")
+#   BlurSoundsPro-<version>-win-x64.zip.sha256   ("<sha256>  <filename>\n", LF only)
 # The zip is the contents of electron-builder's win-unpacked directory, so
 # BlurSoundsPro.exe and resources/app.asar sit at the archive root.
 name: Draft Windows release
@@ -129,10 +129,15 @@ jobs:
             '- Renderer sandbox is on. Context isolation stays on and Node integration stays off.'
             "- Same zip layout as 2.6.7: BlurSoundsPro.exe and resources/app.asar at the root of BlurSoundsPro-$ver-win-x64.zip, plus BlurSoundsPro-$ver-win-x64.zip.sha256."
             ''
-            'Built on GitHub Actions (windows-latest) with ``npm run build``.'
+            'Built on GitHub Actions (windows-latest) with npm run build.'
           ) -join "`n"
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -Path $notesFile -Value $notes -Encoding utf8NoBOM
+          $prev = gh release view "v$ver" --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if (-not ($prev | ConvertFrom-Json).isDraft) { throw "v$ver is already published; not replacing it" }
+            gh release delete "v$ver" --yes
+          }
           gh release create "v$ver" `
             "release/BlurSoundsPro-$ver-win-x64.zip" `
             "release/BlurSoundsPro-$ver-win-x64.zip.sha256" `
