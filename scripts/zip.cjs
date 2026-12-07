@@ -20,4 +20,4 @@ for r,d,f in os.walk('.'):
 z.close()
 import hashlib
 n='BlurSoundsPro-${v}-win-x64.zip'; h=hashlib.sha256(open('../'+n,'rb').read()).hexdigest()
-open('../'+n+'.sha256','w').write(h+'  '+n+chr(10)); print('sha256', h)`], { stdio: 'inherit' });
+open('../'+n+'.sha256','wb').write((h+'  '+n+chr(10)).encode()); print('sha256', h)`], { stdio: 'inherit' });
