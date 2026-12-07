@@ -573,7 +573,7 @@ ipcMain.handle('setup:open', (_e, what) => {
   const urls = { discord: 'discord://-/settings/voice', sound: 'ms-settings:sound', mic: 'ms-settings:privacy-microphone', vrcosc: 'https://docs.vrchat.com/docs/osc-overview', hifi: 'https://vb-audio.com/Cable/', obs: 'https://obsproject.com/kb/audio-sources' };
   if (urls[what]) shell.openExternal(urls[what]); return !!urls[what];
 });
-ipcMain.handle('setup:clipboard', (_e, text) => { require('electron').clipboard.writeText(String(text || '')); return true; });
+ipcMain.handle('setup:clipboard', async (_e, text) => { await require('electron').clipboard.writeText(String(text || '')); return true; });
 
 // ---------------- v2.4.1 stream destination ----------------
 function streamInfoFull() {
@@ -1322,7 +1322,7 @@ function createWindow() {
   win = new BrowserWindow({
     width: 1360, height: 860, minWidth: 1100, minHeight: 700, frame: false, backgroundColor: '#0a0b0d', show: false,
     title: APP_NAME, icon: path.join(__dirname, '..', 'assets', 'icon.png'),
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: false },
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   win.once('ready-to-show', () => win.show());
   win.on('close', (e) => { if (S().app.closeToTray && !quitting) { e.preventDefault(); win.hide(); } });
