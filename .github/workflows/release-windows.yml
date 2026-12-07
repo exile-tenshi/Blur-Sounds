@@ -37,6 +37,12 @@ jobs:
           node-version: 22
           cache: npm
 
+      # SDK 11's single-file publish drops libvosk.dll, onnxruntime.dll, and
+      # DirectML.dll. global.json keeps the helper publish on the .NET 8 SDK.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
       - name: MinGW gcc for RNNoise, SpeexDSP, and the Rust gnu toolchain
         uses: msys2/setup-msys2@v2
         with:
