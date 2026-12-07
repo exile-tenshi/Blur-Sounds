@@ -18,6 +18,10 @@ engine/**/bin/
 engine/**/obj/
 *.local
 
+# Environment secrets
+.env
+.env.*
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
