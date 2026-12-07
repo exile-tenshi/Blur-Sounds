@@ -11,6 +11,13 @@ name: Draft Windows release
 
 on:
   workflow_dispatch:
+  # Push runs this without the file also living on the default branch.
+  # Only workflow edits retrigger a draft build.
+  push:
+    branches:
+      - blur-sounds-pro
+    paths:
+      - .github/workflows/release-windows.yml
 
 permissions:
   contents: write
