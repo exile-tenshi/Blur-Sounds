@@ -129,6 +129,45 @@ class MediaManager {
       this._failStreak = 0;
       this.log(`ring healthy with ${this.methodLabel()}`);
     }
+    this.maybeProbePreferred();
+  }
+  // v2.6.9: gdigrab costs about a full CPU core at 2560x1080/60, ddagrab about 3%. While the ring runs on a
+  // fallback method, test ddagrab + h264_amf in a side process every few minutes and switch back once it works.
+  maybeProbePreferred() {
+    if (this.methodIdx === 0 || !this.ring || this._probe || this.saving) return;
+    if ((METHODS[this.methodIdx] || {}).cap === 'dda' && (METHODS[this.methodIdx] || {}).enc === 'h264_amf') return;
+    const now = Date.now();
+    if (now - this.ringStartedAt < 60000) return;
+    if (!this._nextProbeAt) this._nextProbeAt = now;
+    if (now < this._nextProbeAt) return;
+    this._probeBackoff = Math.min((this._probeBackoff || 120000) * 2, 15 * 60000);
+    this._nextProbeAt = now + this._probeBackoff;
+    const c = this.S().clips;
+    const dir = path.join(os.tmpdir(), 'BlurSoundsPro-probe');
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    try { fs.mkdirSync(dir, { recursive: true }); } catch { return; }
+    const args = ['-hide_banner', '-loglevel', 'error', '-y', ...this.videoArgs(c.video.fps, c.video.bitrateMbps, c.video.display, 'dda', 'h264_amf'),
+      '-t', '8', '-f', 'segment', '-segment_time', '2', '-segment_wrap', '3', '-reset_timestamps', '1', path.join(dir, 'seg%03d.ts')];
+    this.log(`probing dda/h264_amf while on ${this.methodLabel()}`);
+    const p = spawn(this.ffmpeg, args, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+    this._probe = p;
+    p.on('exit', (code) => {
+      this._probe = null;
+      let segs = 0;
+      try { segs = fs.readdirSync(dir).filter((f) => f.endsWith('.ts') && fs.statSync(path.join(dir, f)).size > 0).length; } catch {}
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      if (code === 0 && segs >= 2 && this.methodIdx !== 0 && this.ring && !this.saving) {
+        this.log(`dda/h264_amf works again (${segs} segments); switching back from ${this.methodLabel()}`);
+        this.stopRing();
+        this.methodIdx = 0; this.capture = METHODS[0].cap; this.encoder = METHODS[0].enc;
+        this._probeBackoff = 0;
+        this.scheduleRestart(800);
+        this.emit();
+      } else {
+        this.log(`dda/h264_amf still failing (exit ${code}, ${segs} segments); staying on ${this.methodLabel()}`);
+      }
+    });
+    p.on('error', () => { this._probe = null; });
   }
   advanceMethod(why) {
     const cur = METHODS[this.methodIdx] || METHODS[0];
