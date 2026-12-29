@@ -1096,8 +1096,8 @@ function vcEngineConfig() {
       enabled: true, engine: 'sing', bypass: !!v.bypass,
       sing: {
         preset: s.preset || 'natural', scale: s.scale || 'chromatic', key: Number.isFinite(s.key) ? s.key : 0,
-        strength: s.strength ?? 0.78, retuneMs: s.retuneMs ?? 42, humanize: s.humanize ?? 0.38,
-        reverb: s.reverb ?? 0.32, polish: s.polish ?? 0.82,
+        strength: s.strength ?? 0.90, retuneMs: s.retuneMs ?? 18, humanize: s.humanize ?? 0.28,
+        reverb: s.reverb ?? 0.28, polish: s.polish ?? 0.85,
       },
       ...vcPersonal(v),
     };

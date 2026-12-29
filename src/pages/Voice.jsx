@@ -13,9 +13,9 @@ const QUAL = [
 ];
 
 const SING_PRESETS = {
-  natural: { label: 'Natural Studio', sub: 'Smooth, natural pitch correction with warm studio polish', strength: 0.78, retuneMs: 42, humanize: 0.38, reverb: 0.32, polish: 0.82 },
-  pop: { label: 'Pop / Rap Autotune', sub: 'Fast, tight modern pitch lock with crisp vocal presence', strength: 0.95, retuneMs: 7, humanize: 0.05, reverb: 0.38, polish: 0.90 },
-  ballad: { label: 'Lush Ballad', sub: 'Expressive tuning with silky EQ and rich studio reverb', strength: 0.76, retuneMs: 55, humanize: 0.44, reverb: 0.68, polish: 0.85 },
+  natural: { label: 'Natural Studio', sub: 'Smooth, natural pitch correction with warm studio polish', strength: 0.90, retuneMs: 18, humanize: 0.28, reverb: 0.28, polish: 0.85 },
+  pop: { label: 'Pop / Rap Autotune', sub: 'Fast, tight modern pitch lock with crisp vocal presence', strength: 0.98, retuneMs: 4, humanize: 0.03, reverb: 0.34, polish: 0.92 },
+  ballad: { label: 'Lush Ballad', sub: 'Expressive tuning with silky EQ and rich studio reverb', strength: 0.86, retuneMs: 26, humanize: 0.36, reverb: 0.58, polish: 0.85 },
 };
 const SING_SCALES = [
   { value: 'chromatic', label: 'Chromatic (any song)' },
@@ -56,7 +56,7 @@ export default function Voice() {
   }, [binding]);
   if (!vs) return <div className="page"><div className="empty-state panel"><Icon.vchange size={36} /><h2>Loading…</h2></div></div>;
   const v = vs.settings; const models = vs.models;
-  const sing = { preset: 'natural', scale: 'chromatic', key: 0, strength: 0.78, retuneMs: 42, humanize: 0.38, reverb: 0.32, polish: 0.82, ...(v.sing || {}) };
+  const sing = { preset: 'natural', scale: 'chromatic', key: 0, strength: 0.90, retuneMs: 18, humanize: 0.28, reverb: 0.28, polish: 0.85, ...(v.sing || {}) };
   const set = async (p) => {
     setVs({
       ...vs,
@@ -171,7 +171,7 @@ export default function Voice() {
           <div className="fx">
             <div className="fx-head"><b>Reverb & space</b><span className="fx-tag">studio plate + subtle delay</span></div>
             <label>Reverb <span>{Math.round(sing.reverb * 100)}%</span><input type="range" min={0} max={100} value={Math.round(sing.reverb * 100)} onChange={(e) => set({ sing: { reverb: Number(e.target.value) / 100 } })} /></label>
-            <p className="hint">Speech noise suppression, echo cancel, gate, and mic EQ/comp automatically pause while singing mode is active so sustained notes stay full and clean, and restore as soon as you switch it off.</p>
+            <p className="hint">Your Mic chain (noise suppression, echo cancel, gate, EQ & compressor) stays active while singing mode is on, so background noise and headset bleed stay suppressed.</p>
           </div>
         </section>
       </> : !isDsp ? <>

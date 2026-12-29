@@ -379,16 +379,46 @@ public sealed class Engine
     void MicChain(float[] mono, int n)
     {
         bool on = chainOn && !bypass;
-        // v2.7.0: when autotune singing mode is active (and not A/B bypassed), skip speech NS/AEC/gate and speech EQ/comp
-        // because speech noise suppressors mangle sustained sung notes and double-compressing pumps the studio reverb.
-        bool singActive = changerOn && changer.IsSinging && !changer.IsBypassed;
         if (calIn != null) CalWrite(calRaw, mono, n, false);
-        // HPF -> echo cancel -> DeepFilterNet/RNNoise, then the voice gate (much easier once the noise floor is gone)
-        if (on && !singActive) { try { vc.Process(mono, n); } catch (Exception e) { Err("voice chain", e); } gate.Process(mono, n); }
+        // v2.7.1: HPF -> echo cancel -> DeepFilterNet/RNNoise -> voice gate stay active in singing mode too
+        // so noise suppression, echo cancellation, and gate keep working at the user's chosen settings.
+        if (on) { try { vc.Process(mono, n); } catch (Exception e) { Err("voice chain", e); } gate.Process(mono, n); }
         if (calIn != null) CalWrite(calIn, mono, n, true);
         // v2.5.0: voice changer works on the cleaned-up voice, before EQ/compressor shape the final sound
         if (changerOn) { try { changer.Process(mono, n); } catch (Exception e) { Err("voice changer", e); } }
-        if (on && !singActive) { micEq.Process(mono, n, 1); comp.Process(mono, n); }
+        if (on) { micEq.Process(mono, n, 1); comp.Process(mono, n); }
+    }
+
+    // v2.7.1: offline verification of the real MicChain path (NS + ClearCast + HPF + gate + voice changer + EQ + comp + limiter)
+    public static string MicChainTest(string inWav, string outWav, string cfgPath)
+    {
+        var cfg = JsonNode.Parse(File.ReadAllText(cfgPath));
+        var eng = new Engine(new MMDeviceEnumerator());
+        eng.Configure(cfg);
+        var x = Wav.ReadMono48(inWav);
+        // Prime DeepFilterNet async load if configured
+        var warmup = new float[480];
+        eng.MicChain(warmup, 480);
+        for (int w = 0; w < 60 && eng.vc.NsActive != "DeepFilterNet3" && eng.vc.NsEngine == "deep" && eng.vc.NsOn; w++)
+        {
+            Thread.Sleep(50);
+            Array.Clear(warmup);
+            eng.MicChain(warmup, 480);
+        }
+        var y = new float[x.Length];
+        var blk = new float[480];
+        for (int p = 0; p + 480 <= x.Length; p += 480)
+        {
+            Array.Copy(x, p, blk, 0, 480);
+            eng.MicChain(blk, 480);
+            eng.micLim.Process(blk, 480);
+            Array.Copy(blk, 0, y, p, 480);
+        }
+        Wav.Write(outWav, y, 48000);
+        string nsActive = eng.vc.NsActive;
+        double nsCut = eng.vc.NsCutDb;
+        eng.vc.Dispose(); eng.changer.Dispose();
+        return $"{{\"nsActive\":\"{nsActive}\",\"nsCutDb\":{nsCut:F2},\"singActive\":{(eng.changerOn && eng.changer.IsSinging ? "true" : "false")}}}";
     }
 
     // v2.4.2 EQ check: tones through the real mic-chain code (configured from the same JSON the app sends) and through a

@@ -38,7 +38,7 @@ public sealed class VcConfig
         c.Adapt = Math.Clamp((double?)v["adapt"] ?? 0, 0, 1); c.AdaptPath = (string)v["adaptPath"];
         c.CeilHz = Math.Clamp((double?)v["ceilHz"] ?? 0, 0, 1000);
         c.GateDb = v["gateDb"] is JsonValue gv && gv.TryGetValue<double>(out var gd) ? Math.Clamp(gd, -90, -10) : double.NaN;
-        c.Sing = SingConfig.From(v["sing"], c.UserHz);
+        c.Sing = SingConfig.From(v["sing"], c.UserHz, c.GateDb);
         return c;
     }
     public string ModelKey => $"{CvPath}|{F0Path}|{VoicePath}|{Quality}|{Device}|{F0Method}|{AdaptPath}";
