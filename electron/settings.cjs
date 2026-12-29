@@ -81,7 +81,7 @@ function defaults() {
       enabled: false, engine: 'ai', voice: 'lyra', preset: 'm2f', bypass: false, hotkey: '',
       pitch: 0, autoPitch: true, targetHz: 202, quality: 'balanced', device: 'gpu', f0: 'auto', expressive: 0.4, envMix: 0.7, blendWith: null, blend: 0, natural: true, natBlend: 0.75,
       dsp: { pitch: 11, formant: 11, targetHz: 191 },
-      sing: { preset: 'natural', scale: 'chromatic', key: 0, strength: 0.90, retuneMs: 18, humanize: 0.28, reverb: 0.28, polish: 0.85 },
+      sing: { preset: 'snap', scale: 'auto', key: 0, strength: 1.0, retuneMs: 12, humanize: 0.0, reverb: 0.62, polish: 0.95 },
       custom: [],
       presets: [], personal: null, calibration: null, maturity: 0.5, // v2.6.4 voice age: 0 = younger, 1 = mature (always an adult range)
       // v2.5.3 calibrate from my voice
@@ -152,6 +152,11 @@ class Store {
       if (oldD && newD && eq(sg.strength, oldD.strength) && eq(sg.retuneMs, oldD.retuneMs) && eq(sg.humanize, oldD.humanize) && eq(sg.reverb, oldD.reverb) && eq(sg.polish, oldD.polish)) {
         Object.assign(sg, newD);
       }
+    }
+    // v2.7.2 migration: switch existing singing settings once to the new Studio Snap preset (keep all other settings)
+    if (sg && !sg.mig272) {
+      sg.mig272 = true;
+      Object.assign(sg, { preset: 'snap', scale: 'auto', strength: 1.0, retuneMs: 12, humanize: 0.0, reverb: 0.62, polish: 0.95 });
     }
     // v2.1 chatbox migration: keep the user's order, add weather right after time, then any new modules
     const cb = this.data.chatbox; cb.order = Array.isArray(cb.order) ? cb.order : [];

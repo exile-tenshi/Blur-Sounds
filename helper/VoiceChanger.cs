@@ -117,7 +117,7 @@ public sealed class VoiceChanger : IDisposable
         ["state"] = State, ["error"] = Error, ["provider"] = Provider, ["f0"] = F0Engine, ["inferMs"] = Math.Round(InferMs, 1), ["inferP95"] = Math.Round(InferP95, 1),
         ["latencyMs"] = Math.Round(LatencyMs), ["dropouts"] = Dropouts, ["inHz"] = Math.Round(InHz), ["outHz"] = Math.Round(OutHz), ["shift"] = Math.Round(ShiftSemis, 1),
         ["bypass"] = cfg.Bypass, ["engine"] = cfg.Engine,
-        ["note"] = sing?.TargetNote, ["detectedKey"] = sing?.DetectedKey,
+        ["note"] = sing?.TargetNote, ["inCents"] = sing != null ? Math.Round(sing.InCents, 1) : 0, ["detectedKey"] = sing?.DetectedKey,
         ["natural"] = ai != null && cfg.Natural ? new JsonObject { ["now"] = ai.Nat.Now, ["laughs"] = ai.Nat.Laughs, ["noises"] = ai.Nat.Noises } : null,
     };
 

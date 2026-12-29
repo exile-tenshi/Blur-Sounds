@@ -1,9 +1,9 @@
-// v2.7.1 Real-time autotune singing voice & studio vocal polish chain.
+// v2.7.2 Real-time autotune singing voice & studio vocal polish chain.
 // Pure C# DSP at 48 kHz mono, zero per-block heap allocations, ~27 ms algorithmic latency.
 // Pipeline: HPF -> singing-safe soft downward expander -> YIN pitch tracker (octave-error rejection, dropout bridging, V/UV)
-// -> scale quantizer (tight hysteresis + sustained-note vibrato preservation) -> sample-accurate formant-preserving TD-PSOLA
+// -> Krumhansl-Schmuckler auto key detector -> scale quantizer (Time 0..200 ms + Flex 0..100%) -> sample-accurate formant-preserving TD-PSOLA
 // -> de-esser -> studio EQ -> slow automatic vocal leveler -> soft-knee vocal compressor
-// -> subtle analog warmth -> studio plate reverb & subtle delay -> clean output limiter.
+// -> subtle analog warmth -> 6-comb 3-allpass lush studio plate reverb (& optional delay) -> clean output limiter.
 using System.Diagnostics;
 using System.Text.Json.Nodes;
 
@@ -11,15 +11,14 @@ namespace Bsp;
 
 public sealed class SingConfig
 {
-    public string Preset = "natural"; // natural | pop | ballad
-    public string Scale = "chromatic"; // chromatic | auto | major | minor | majPent | minPent | blues | harmMinor
+    public string Preset = "snap"; // snap | natural | pop | ballad
+    public string Scale = "auto"; // auto | chromatic | major | minor | majPent | minPent | blues | harmMinor
     public int Key = 0; // 0=C .. 11=B
-    public double Strength = 0.90; // 0..1 pitch correction amount
-    public double RetuneMs = 18; // 1..150 ms retune speed (lower = harder snap)
-    public double Humanize = 0.28; // 0..1 sustained-note vibrato preservation
-    public double Reverb = 0.28; // 0..1 studio reverb + subtle delay amount
-    public double Polish = 0.85; // 0..1 studio EQ + auto-level + comp + de-ess + warmth
-    public bool LightNs = false; // optional light speech NS alongside AEC during singing
+    public double Strength = 1.0; // 0..1 pitch correction amount
+    public double RetuneMs = 12; // 0..200 ms Time (glide speed; 0-25 ms = hard snap, 150-200 ms = organic)
+    public double Humanize = 0.0; // 0..1 Flex (0 = dead-flat lock, higher = organic variation & vibrato)
+    public double Reverb = 0.62; // 0..1 studio plate reverb amount
+    public double Polish = 0.95; // 0..1 studio EQ + auto-level + comp + de-ess + warmth
     public double UserHz = 0; // optional calibrated speaking pitch from VoiceCalib
     public double GateDb = double.NaN; // optional calibrated noise floor threshold from VoiceCalib
 
@@ -27,16 +26,15 @@ public sealed class SingConfig
     {
         var c = new SingConfig { UserHz = userHz, GateDb = gateDb };
         if (s == null) return c;
-        c.Preset = ((string)s["preset"] ?? "natural").ToLowerInvariant();
+        c.Preset = ((string)s["preset"] ?? "snap").ToLowerInvariant();
         ApplyPresetDefaults(c);
-        if (s["scale"] != null) c.Scale = ((string)s["scale"] ?? "chromatic").ToLowerInvariant();
+        if (s["scale"] != null) c.Scale = ((string)s["scale"] ?? c.Scale).ToLowerInvariant();
         if (s["key"] != null) c.Key = Math.Clamp((int?)s["key"] ?? 0, 0, 11);
         if (s["strength"] != null) c.Strength = Math.Clamp((double?)s["strength"] ?? c.Strength, 0, 1);
-        if (s["retuneMs"] != null) c.RetuneMs = Math.Clamp((double?)s["retuneMs"] ?? c.RetuneMs, 1, 150);
+        if (s["retuneMs"] != null) c.RetuneMs = Math.Clamp((double?)s["retuneMs"] ?? c.RetuneMs, 0, 200);
         if (s["humanize"] != null) c.Humanize = Math.Clamp((double?)s["humanize"] ?? c.Humanize, 0, 1);
         if (s["reverb"] != null) c.Reverb = Math.Clamp((double?)s["reverb"] ?? c.Reverb, 0, 1);
         if (s["polish"] != null) c.Polish = Math.Clamp((double?)s["polish"] ?? c.Polish, 0, 1);
-        if (s["lightNs"] != null) c.LightNs = (bool?)s["lightNs"] ?? false;
         if (s["gateDb"] is JsonValue gv && gv.TryGetValue<double>(out var gd)) c.GateDb = Math.Clamp(gd, -90, -10);
         return c;
     }
@@ -45,13 +43,19 @@ public sealed class SingConfig
     {
         switch (c.Preset)
         {
+            case "natural":
+                c.Scale = "chromatic";
+                c.Strength = 0.90; c.RetuneMs = 18; c.Humanize = 0.28; c.Reverb = 0.28; c.Polish = 0.85; break;
             case "pop":
+                c.Scale = "chromatic";
                 c.Strength = 0.98; c.RetuneMs = 4; c.Humanize = 0.03; c.Reverb = 0.34; c.Polish = 0.92; break;
             case "ballad":
+                c.Scale = "chromatic";
                 c.Strength = 0.86; c.RetuneMs = 26; c.Humanize = 0.36; c.Reverb = 0.58; c.Polish = 0.85; break;
-            default: // "natural"
-                c.Preset = "natural";
-                c.Strength = 0.90; c.RetuneMs = 18; c.Humanize = 0.28; c.Reverb = 0.28; c.Polish = 0.85; break;
+            default: // "snap" (Studio Snap)
+                c.Preset = "snap";
+                c.Scale = "auto";
+                c.Strength = 1.00; c.RetuneMs = 12; c.Humanize = 0.00; c.Reverb = 0.62; c.Polish = 0.95; break;
         }
     }
 }
@@ -70,11 +74,25 @@ public sealed class SingVoice
     public double InHz { get; private set; }
     public double OutHz { get; private set; }
     public double Shift { get; private set; }
+    public double InCents { get; private set; } // live signed cents offset from target note (-50..+50)
     public double CpuMs { get; private set; }
     public string TargetNote { get; private set; } = "";
     public string DetectedKey { get; private set; } = "";
 
     static readonly string[] NoteNames = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+
+    // Krumhansl-Kessler tonal hierarchy profiles (zero-mean unit-norm) for accurate real-time auto key detection
+    static readonly double[] KsMaj = NormalizeProfile(new[] { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 });
+    static readonly double[] KsMin = NormalizeProfile(new[] { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 });
+    static double[] NormalizeProfile(double[] p)
+    {
+        double mean = 0; for (int i = 0; i < 12; i++) mean += p[i]; mean /= 12.0;
+        double norm = 0; var o = new double[12];
+        for (int i = 0; i < 12; i++) { o[i] = p[i] - mean; norm += o[i] * o[i]; }
+        norm = Math.Sqrt(norm);
+        for (int i = 0; i < 12; i++) o[i] /= norm;
+        return o;
+    }
 
     // Ring buffers for TD-PSOLA (all pre-allocated)
     readonly float[] x = new float[Cap];
@@ -94,7 +112,8 @@ public sealed class SingVoice
 
     // Pitch tracking / quantization state
     double lastVoicedHz;
-    int rawUnvoiced; // raw tracker misses before declaring unvoiced (bridges 1-2 frame vowel dips)
+    double prevMidi = double.NaN;
+    int rawUnvoiced;
     int unvoicedFrames;
     bool wasUnvoiced = true;
     double lockedMidi = double.NaN;
@@ -107,6 +126,7 @@ public sealed class SingVoice
     int autoKey = 0;
     bool autoMinor = false;
     bool autoLocked = false;
+    double autoLockCorr = 0;
 
     // Configuration (zero-alloc change detection)
     SingConfig cfg = new();
@@ -124,14 +144,14 @@ public sealed class SingVoice
     readonly Biquad eqPres = new();
     readonly Biquad eqAir = new();
     double deessSibEnv, deessFullEnv;
-    double agcEnv = 0.08; // slow active-vocal RMS tracker
+    double agcEnv = 0.08;
     double agcGain = 1.0;
     double compEnv;
     double dcX1, dcY1;
     double limEnv;
 
-    // Studio plate reverb (4 damped combs + 2 allpasses + pre-delay + wet HPF/LPF)
-    readonly float[] preDelay = new float[864]; // 18 ms
+    // Dense 6-comb 3-allpass studio plate reverb + pre-delay + wet HPF/LPF
+    readonly float[] preDelay = new float[1056]; // 22 ms pre-delay for wide upfront vocal separation
     int prePos;
     readonly float[][] combBuf;
     readonly int[] combPos;
@@ -141,7 +161,7 @@ public sealed class SingVoice
     readonly Biquad revHpf = new();
     readonly Biquad revLpf = new();
 
-    // Subtle vocal delay (~140 ms, band-limited)
+    // Subtle vocal delay (~140 ms, band-limited; disabled on "snap" preset for pure lush reverb)
     readonly float[] dlyBuf = new float[6720];
     int dlyPos;
     readonly Biquad dlyHpf = new();
@@ -151,20 +171,20 @@ public sealed class SingVoice
 
     public SingVoice()
     {
-        int[] combLens = { 1557, 1617, 1491, 1422 };
+        int[] combLens = { 1557, 1617, 1491, 1422, 1277, 1356 };
         combBuf = new float[combLens.Length][];
         combPos = new int[combLens.Length];
         combLp = new float[combLens.Length];
         for (int i = 0; i < combLens.Length; i++) combBuf[i] = new float[combLens[i]];
 
-        int[] apLens = { 225, 556 };
+        int[] apLens = { 225, 556, 441 };
         apBuf = new float[apLens.Length][];
         apPos = new int[apLens.Length];
         for (int i = 0; i < apLens.Length; i++) apBuf[i] = new float[apLens[i]];
 
         InitBandpass(6800, 1.8);
-        revHpf.Set("lowcut", 260, 0, 0.707, Fs);
-        revLpf.Set("highcut", 7200, 0, 0.707, Fs);
+        revHpf.Set("lowcut", 280, 0, 0.707, Fs);
+        revLpf.Set("highcut", 6800, 0, 0.707, Fs);
         dlyHpf.Set("lowcut", 350, 0, 0.707, Fs);
         dlyLpf.Set("highcut", 3600, 0, 0.707, Fs);
         ConfigurePolish();
@@ -195,9 +215,10 @@ public sealed class SingVoice
         double p = cfg.Polish;
         double hpfHz = cfg.UserHz > 70 ? Math.Clamp(cfg.UserHz * 0.55, 65, 95) : 80;
         double mudHz = cfg.UserHz > 70 ? Math.Clamp(cfg.UserHz * 2.2, 220, 320) : 275;
-        double mudDb = cfg.Preset == "pop" ? -2.4 : cfg.Preset == "ballad" ? -1.6 : -2.0;
-        double presDb = cfg.Preset == "pop" ? 3.2 : cfg.Preset == "ballad" ? 1.9 : 2.5;
-        double airDb = cfg.Preset == "pop" ? 2.6 : cfg.Preset == "ballad" ? 2.2 : 2.0;
+        bool isSnap = cfg.Preset == "snap";
+        double mudDb = isSnap ? -3.0 : cfg.Preset == "pop" ? -2.4 : cfg.Preset == "ballad" ? -1.6 : -2.0;
+        double presDb = isSnap ? 3.8 : cfg.Preset == "pop" ? 3.2 : cfg.Preset == "ballad" ? 1.9 : 2.5;
+        double airDb = isSnap ? 3.4 : cfg.Preset == "pop" ? 2.6 : cfg.Preset == "ballad" ? 2.2 : 2.0;
         hpf.Set("lowcut", hpfHz, 0, 0.707, Fs);
         eqMud.Set("peak", mudHz, mudDb * p, 1.15, Fs);
         eqPres.Set("peak", 3200, presDb * p, 0.9, Fs);
@@ -209,10 +230,10 @@ public sealed class SingVoice
         Array.Clear(x); Array.Clear(xlp); Array.Clear(acc); Array.Clear(wsum);
         Array.Clear(f0Ring); Array.Clear(shiftRing);
         inEnd = f0Done = ma = 0; tsExact = 0; lpState = 0;
-        lastVoicedHz = 0; rawUnvoiced = 0; unvoicedFrames = 0; wasUnvoiced = true;
+        lastVoicedHz = 0; prevMidi = double.NaN; rawUnvoiced = 0; unvoicedFrames = 0; wasUnvoiced = true;
         lockedMidi = centerMidi = double.NaN; noteAge = 0;
-        curShift = 0; voicedMix = 0; medCount = 0;
-        Array.Clear(pcHist); pcTotal = 0; autoLocked = false;
+        curShift = 0; InCents = 0; voicedMix = 0; medCount = 0;
+        Array.Clear(pcHist); pcTotal = 0; autoLocked = false; autoLockCorr = 0; DetectedKey = "";
         expEnv = 0; expGain = 1.0; expHold = 0;
         deessSibEnv = deessFullEnv = compEnv = limEnv = dcX1 = dcY1 = 0;
         agcEnv = 0.08; agcGain = 1.0;
@@ -228,14 +249,12 @@ public sealed class SingVoice
         sw.Restart();
         // 1. Pre-HPF + singing-safe soft downward expander + write into PSOLA ring buffer
         const float lpAlpha = 0.088f; // ~700 Hz @ 48 kHz
-        // Place expander 4 dB below calibrated gate (or -52 dBFS default) so soft sung tails & breaths stay intact,
-        // while room noise is gently tucked down by up to 18 dB before auto-leveling, compression, and reverb.
         double expThreshDb = !double.IsNaN(cfg.GateDb) ? Math.Clamp(cfg.GateDb - 4.0, -68.0, -34.0) : -52.0;
-        const double expEnvAtk = 0.0042; // ~5 ms
-        const double expEnvRel = 0.00010; // ~210 ms
-        const double expGainAtk = 0.0042; // ~5 ms open
-        const double expGainRel = 0.00008; // ~260 ms smooth close
-        const int expHoldSamples = 5760; // 120 ms hold for soft phrase endings
+        const double expEnvAtk = 0.0042;
+        const double expEnvRel = 0.00010;
+        const double expGainAtk = 0.0042;
+        const double expGainRel = 0.00008;
+        const int expHoldSamples = 5760;
 
         for (int i = 0; i < n; i++)
         {
@@ -260,7 +279,7 @@ public sealed class SingVoice
             else
             {
                 double below = expThreshDb - envDb;
-                double cutDb = Math.Min(18.0, below * 1.5); // gentle 2.5:1 downward expansion, max -18 dB
+                double cutDb = Math.Min(18.0, below * 1.5);
                 targetExp = Db.ToLin(-cutDb);
             }
             expGain += (targetExp - expGain) * (targetExp > expGain ? expGainAtk : expGainRel);
@@ -274,8 +293,6 @@ public sealed class SingVoice
         inEnd += n;
 
         // 2. Pitch tracking at 5 ms hops (240 samples @ 48 kHz), centered on the frame.
-        // Needs 256*3 = 768 samples of future audio around the frame center; since Delay = 1296,
-        // the pitch & shift at ts/t are always ready with zero extra latency.
         while ((f0Done + 1) * Hop48 + 768 <= inEnd)
         {
             long center = f0Done * Hop48 + Hop48 / 2;
@@ -286,7 +303,6 @@ public sealed class SingVoice
                 if (j < 2) dec[i] = 0;
                 else
                 {
-                    // 5-tap anti-alias lowpass decimation 48k -> 16k
                     dec[i] = 0.1f * x[(j - 2) & Mask] + 0.2f * x[(j - 1) & Mask] + 0.4f * x[j & Mask]
                            + 0.2f * x[(j + 1) & Mask] + 0.1f * x[(j + 2) & Mask];
                 }
@@ -300,7 +316,6 @@ public sealed class SingVoice
             }
             else if (lastVoicedHz > 0 && rawUnvoiced < 2)
             {
-                // Bridge 1-2 frame (5-10 ms) YIN dips inside sustained vowels so TD-PSOLA never glitches to dry
                 rawUnvoiced++;
                 bridgedHz = (float)lastVoicedHz;
             }
@@ -328,7 +343,6 @@ public sealed class SingVoice
             if (voiced)
             {
                 double pa = Math.Clamp(Fs / f0, 48.0, MaxGh);
-                // Advance analysis pitch mark ma to stay locked to glottal closure peaks near ts
                 if (ma < ts - pa * 1.5 || ma > ts + pa * 1.5)
                 {
                     ma = FindPeakNear(ts, (int)Math.Max(12, pa * 0.45));
@@ -344,7 +358,6 @@ public sealed class SingVoice
                 double sh = ShiftAt(ts);
                 double pf = Math.Pow(2.0, sh / 12.0);
                 double ps = pa / pf;
-                // Standard 2*pa Hann grain (only widen slightly for large downward shifts) to avoid comb-filtering
                 int gh = Math.Min(MaxGh, Math.Max(24, (int)Math.Ceiling(Math.Max(pa, ps * 1.02))));
                 double invGh = Math.PI / gh;
                 for (int j = -gh; j <= gh; j++)
@@ -368,29 +381,30 @@ public sealed class SingVoice
         long want0 = inEnd - n - Delay;
         long ready = (long)Math.Floor(tsExact) - MaxGh - 1;
         double polish = cfg.Polish;
+        bool isSnap = cfg.Preset == "snap";
         bool isPop = cfg.Preset == "pop";
         bool isBallad = cfg.Preset == "ballad";
 
-        // Slow automatic vocal leveler parameters (keeps quiet and loud mics consistent and present)
-        const double agcTarget = 0.20; // ~-16.0 dBFS RMS target active vocal envelope
-        const double agcEnvAtk = 0.000083; // ~250 ms
-        const double agcEnvRel = 0.000026; // ~800 ms
-        const double agcGainAtk = 0.000115; // ~180 ms (turn down smoothly on loud peaks)
-        const double agcGainRel = 0.000046; // ~450 ms (turn up slowly, no pumping)
+        // Slow automatic vocal leveler parameters
+        const double agcTarget = 0.20;
+        const double agcEnvAtk = 0.000083;
+        const double agcEnvRel = 0.000026;
+        const double agcGainAtk = 0.000115;
+        const double agcGainRel = 0.000046;
 
-        // Compressor parameters
-        double compThreshDb = isPop ? -18.5 : isBallad ? -17.5 : -18.0;
-        double compRatio = isPop ? 3.4 : isBallad ? 2.6 : 2.8;
-        double compMakeup = Db.ToLin((isPop ? 3.8 : isBallad ? 3.0 : 3.3) * polish);
-        const double compAtk = 0.00208; // ~10 ms
-        const double compRel = 0.000198; // ~105 ms
+        // Compressor parameters (tight, upfront studio compression on "snap")
+        double compThreshDb = isSnap ? -20.0 : isPop ? -18.5 : isBallad ? -17.5 : -18.0;
+        double compRatio = isSnap ? 4.2 : isPop ? 3.4 : isBallad ? 2.6 : 2.8;
+        double compMakeup = Db.ToLin((isSnap ? 4.4 : isPop ? 3.8 : isBallad ? 3.0 : 3.3) * polish);
+        const double compAtk = 0.00208;
+        const double compRel = 0.000198;
         const double kneeDb = 6.0;
 
-        // Reverb & delay parameters
-        float revWet = (float)(cfg.Reverb * (isBallad ? 0.34 : isPop ? 0.26 : 0.24));
-        float revFb = isBallad ? 0.84f : isPop ? 0.73f : 0.76f;
-        float revDamp = isBallad ? 0.30f : isPop ? 0.22f : 0.26f;
-        float dlyWet = (float)(cfg.Reverb * (isBallad ? 0.13 : isPop ? 0.09 : 0.07));
+        // Reverb & delay parameters ("snap": lush long-tail plate, zero distinct delay repeats)
+        float revWet = (float)(cfg.Reverb * (isSnap ? 0.42 : isBallad ? 0.34 : isPop ? 0.26 : 0.24));
+        float revFb = isSnap ? 0.875f : isBallad ? 0.84f : isPop ? 0.73f : 0.76f;
+        float revDamp = isSnap ? 0.24f : isBallad ? 0.30f : isPop ? 0.22f : 0.26f;
+        float dlyWet = isSnap ? 0f : (float)(cfg.Reverb * (isBallad ? 0.13 : isPop ? 0.09 : 0.07));
         float dlyFb = isBallad ? 0.25f : 0.17f;
 
         for (int i = 0; i < n; i++)
@@ -406,7 +420,7 @@ public sealed class SingVoice
                 float dryS = x[t & Mask];
                 bool frameVoiced = PitchAt(t) > 0 && Math.Abs(ShiftAt(t)) > 0.003f;
                 float targetMix = frameVoiced ? 1f : 0f;
-                voicedMix += (targetMix - voicedMix) * 0.0045f; // ~4.6 ms click-free crossfade
+                voicedMix += (targetMix - voicedMix) * 0.0045f;
                 if (t < ready)
                 {
                     float ws = wsum[t & Mask];
@@ -424,7 +438,7 @@ public sealed class SingVoice
                 }
             }
 
-            // 4a. Split-band De-Esser (targets 5.5-8.5 kHz sibilance without dulling vocals)
+            // 4a. Split-band De-Esser
             if (polish > 0.01)
             {
                 double bp = bpB0 * s + bpB1 * bpX1 + bpB2 * bpX2 - bpA1 * bpY1 - bpA2 * bpY2;
@@ -439,7 +453,7 @@ public sealed class SingVoice
                 }
             }
 
-            // 4b. Flattering Studio Vocal EQ (mud cut + presence + silky air)
+            // 4b. Flattering Studio Vocal EQ
             if (polish > 0.01)
             {
                 s = eqMud.Process(s, 0);
@@ -447,15 +461,15 @@ public sealed class SingVoice
                 s = eqAir.Process(s, 0);
             }
 
-            // 4c. Slow Automatic Vocal Leveler (only tracks active vocal above noise floor -> never pumps room noise)
+            // 4c. Slow Automatic Vocal Leveler
             if (polish > 0.01)
             {
                 double a = Math.Abs(s);
-                if (a > 0.005 && expGain > 0.85) // active singing above ~-46 dBFS
+                if (a > 0.005 && expGain > 0.85)
                 {
                     agcEnv += (a - agcEnv) * (a > agcEnv ? agcEnvAtk : agcEnvRel);
                 }
-                double wantAgc = Math.Clamp(agcTarget / (agcEnv + 1e-5), 0.92, 4.5); // -0.7 dB .. +13.1 dB
+                double wantAgc = Math.Clamp(agcTarget / (agcEnv + 1e-5), 0.92, 4.5);
                 agcGain += (wantAgc - agcGain) * (wantAgc < agcGain ? agcGainAtk : agcGainRel);
                 double appliedAgc = 1.0 + (agcGain - 1.0) * polish;
                 s = (float)(s * appliedAgc);
@@ -485,18 +499,18 @@ public sealed class SingVoice
                 s = (float)(s * gain);
             }
 
-            // 4e. Subtle Analog Warmth (harmonic richness, DC-blocked)
+            // 4e. Subtle Analog Warmth
             if (polish > 0.01)
             {
-                double drive = 1.50;
+                double drive = isSnap ? 1.65 : 1.50;
                 double sat = Math.Tanh(s * drive) / drive;
                 double dc = sat - dcX1 + 0.998 * dcY1;
                 dcX1 = sat; dcY1 = dc;
-                double warmMix = 0.12 * polish;
+                double warmMix = (isSnap ? 0.14 : 0.12) * polish;
                 s = (float)(s * (1.0 - warmMix) + dc * warmMix);
             }
 
-            // 4f. Studio Plate Reverb + Subtle Band-Limited Delay
+            // 4f. Dense 6-Comb 3-Allpass Studio Plate Reverb (+ optional delay on non-snap presets)
             if (revWet > 0.001f || dlyWet > 0.001f)
             {
                 float revIn = preDelay[prePos];
@@ -515,7 +529,7 @@ public sealed class SingVoice
                     combPos[c] = cp;
                     rSum += y;
                 }
-                rSum *= 0.25f;
+                rSum *= (1f / combBuf.Length);
                 for (int a = 0; a < apBuf.Length; a++)
                 {
                     var ab = apBuf[a];
@@ -530,10 +544,14 @@ public sealed class SingVoice
                 rSum = revHpf.Process(rSum, 0);
                 rSum = revLpf.Process(rSum, 0);
 
-                float dOut = dlyBuf[dlyPos];
-                float dFilt = dlyLpf.Process(dlyHpf.Process(dOut, 0), 0);
-                dlyBuf[dlyPos] = s + dFilt * dlyFb;
-                if (++dlyPos >= dlyBuf.Length) dlyPos = 0;
+                float dFilt = 0;
+                if (dlyWet > 0.001f)
+                {
+                    float dOut = dlyBuf[dlyPos];
+                    dFilt = dlyLpf.Process(dlyHpf.Process(dOut, 0), 0);
+                    dlyBuf[dlyPos] = s + dFilt * dlyFb;
+                    if (++dlyPos >= dlyBuf.Length) dlyPos = 0;
+                }
 
                 s += rSum * revWet + dFilt * dlyWet;
             }
@@ -592,7 +610,6 @@ public sealed class SingVoice
 
     float DetectPitchYin()
     {
-        // Energy & ZCR gate for clean voiced/unvoiced separation
         double energy = 0;
         int zc = 0;
         for (int i = 0; i < YinWin; i++)
@@ -602,8 +619,8 @@ public sealed class SingVoice
             if (i > 0 && ((v >= 0) != (dec[i - 1] >= 0))) zc++;
         }
         double rms = Math.Sqrt(energy / YinWin);
-        if (rms < 0.0018) return 0; // below ~-55 dBFS
-        if ((double)zc / YinWin > 0.42) return 0; // strong sibilant / unvoiced consonant
+        if (rms < 0.0018) return 0;
+        if ((double)zc / YinWin > 0.42) return 0;
 
         int n = YinWin - YinMaxLag;
         double run = 0;
@@ -620,7 +637,6 @@ public sealed class SingVoice
             cmndf[tau] = run > 1e-12 ? diff * tau / run : 1.0;
         }
 
-        // First dip below 0.15 (standard YIN avoids sub-harmonic octave-down errors)
         int best = -1;
         for (int tau = YinMinLag; tau < YinMaxLag; tau++)
         {
@@ -639,7 +655,6 @@ public sealed class SingVoice
             if (mn > 0.36 || best < YinMinLag) return 0;
         }
 
-        // Octave-error rejection: check half-lag (octave up) and continuity with lastVoicedHz
         int half = best / 2;
         if (half >= YinMinLag && cmndf[half] < 0.22 && cmndf[half] < cmndf[best] * 1.35)
         {
@@ -664,7 +679,6 @@ public sealed class SingVoice
             }
         }
 
-        // Parabolic interpolation for sub-sample precision (< 1 cent)
         double a0 = cmndf[best - 1], b0 = cmndf[best], c0 = cmndf[best + 1];
         double den = a0 - 2 * b0 + c0;
         double tauInterp = best + (Math.Abs(den) > 1e-12 ? Math.Clamp(0.5 * (a0 - c0) / den, -0.5, 0.5) : 0);
@@ -685,36 +699,64 @@ public sealed class SingVoice
 
     void UpdateAutoKey(double midi)
     {
-        int pc = ((int)Math.Round(midi) % 12 + 12) % 12;
-        for (int i = 0; i < 12; i++) pcHist[i] *= 0.9985;
-        pcHist[pc] += 1.0;
-        pcTotal = pcTotal * 0.9985 + 1.0;
-        if (pcTotal < 250) { autoLocked = false; DetectedKey = ""; return; }
+        // Weight stable held notes 2x higher than fast slides, and soft-bin across adjacent pitch classes
+        double stabW = (!double.IsNaN(prevMidi) && Math.Abs(midi - prevMidi) < 0.25) ? 2.0 : 0.6;
+        prevMidi = midi;
 
-        int majMask = ScaleMask("major"), minMask = ScaleMask("minor");
-        double bestScore = -1e9, secondScore = -1e9;
+        double mFloor = Math.Floor(midi);
+        double frac = midi - mFloor;
+        int pc0 = (((int)mFloor) % 12 + 12) % 12;
+        int pc1 = (pc0 + 1) % 12;
+        for (int i = 0; i < 12; i++) pcHist[i] *= 0.9992;
+        pcHist[pc0] += stabW * (1.0 - frac);
+        pcHist[pc1] += stabW * frac;
+        pcTotal = pcTotal * 0.9992 + stabW;
+
+        if (pcTotal < 75.0) return; // ~0.35-0.5 s of voiced singing before locking
+
+        // Normalize histogram to zero-mean unit-norm for Pearson correlation against Krumhansl-Kessler profiles
+        double mean = 0;
+        for (int i = 0; i < 12; i++) mean += pcHist[i];
+        mean /= 12.0;
+        double norm = 0;
+        for (int i = 0; i < 12; i++) { double d = pcHist[i] - mean; norm += d * d; }
+        norm = Math.Sqrt(norm);
+        if (norm < 1e-6) return;
+
+        double bestCorr = -2.0, secondCorr = -2.0;
         int bestKey = 0; bool bestMin = false;
         for (int k = 0; k < 12; k++)
         {
-            for (int m = 0; m < 2; m++)
+            double cMaj = 0, cMin = 0;
+            for (int i = 0; i < 12; i++)
             {
-                int mask = m == 0 ? majMask : minMask;
-                double sc = 0;
-                for (int i = 0; i < 12; i++)
-                {
-                    int rel = (i - k + 12) % 12;
-                    bool inScale = ((mask >> rel) & 1) != 0;
-                    double w = inScale ? (rel == 0 ? 1.5 : rel == 7 ? 1.2 : 1.0) : -1.3;
-                    sc += pcHist[i] * w;
-                }
-                if (sc > bestScore) { secondScore = bestScore; bestScore = sc; bestKey = k; bestMin = m == 1; }
-                else if (sc > secondScore) { secondScore = sc; }
+                double v = (pcHist[(k + i) % 12] - mean) / norm;
+                cMaj += v * KsMaj[i];
+                cMin += v * KsMin[i];
+            }
+            if (cMaj > bestCorr) { secondCorr = bestCorr; bestCorr = cMaj; bestKey = k; bestMin = false; }
+            else if (cMaj > secondCorr) { secondCorr = cMaj; }
+            if (cMin > bestCorr) { secondCorr = bestCorr; bestCorr = cMin; bestKey = k; bestMin = true; }
+            else if (cMin > secondCorr) { secondCorr = cMin; }
+        }
+
+        if (!autoLocked)
+        {
+            if (bestCorr > 0.35 && (bestCorr - secondCorr) > 0.04)
+            {
+                autoKey = bestKey; autoMinor = bestMin; autoLocked = true; autoLockCorr = bestCorr;
+                DetectedKey = NoteNames[autoKey] + (autoMinor ? " Minor" : " Major");
             }
         }
-        if (bestScore > 0 && (bestScore - secondScore) / (pcTotal + 1e-6) > 0.08)
+        else if (bestKey == autoKey && bestMin == autoMinor)
         {
-            autoKey = bestKey; autoMinor = bestMin; autoLocked = true;
-            DetectedKey = NoteNames[autoKey] + (autoMinor ? " min" : " maj");
+            autoLockCorr = bestCorr;
+        }
+        else if (bestCorr > 0.45 && bestCorr > autoLockCorr + 0.12)
+        {
+            // Adapt smoothly if the user switches songs to a clearly different key
+            autoKey = bestKey; autoMinor = bestMin; autoLockCorr = bestCorr;
+            DetectedKey = NoteNames[autoKey] + (autoMinor ? " Minor" : " Major");
         }
     }
 
@@ -723,7 +765,7 @@ public sealed class SingVoice
         if (cfg.Scale == "auto")
         {
             if (autoLocked) { root = autoKey; return ScaleMask(autoMinor ? "minor" : "major"); }
-            root = 0; return 0xFFF;
+            root = 0; return 0xFFF; // sensible chromatic fallback until confident (~0.4 s)
         }
         root = cfg.Key;
         return ScaleMask(cfg.Scale);
@@ -736,8 +778,7 @@ public sealed class SingVoice
         {
             unvoicedFrames++;
             wasUnvoiced = true;
-            if (unvoicedFrames > 20) { lockedMidi = double.NaN; centerMidi = double.NaN; noteAge = 0; TargetNote = ""; }
-            // Hold shift through brief (<30 ms) consonant closures, then decay smoothly toward 0
+            if (unvoicedFrames > 20) { lockedMidi = double.NaN; centerMidi = double.NaN; prevMidi = double.NaN; noteAge = 0; TargetNote = ""; InCents = 0; }
             if (unvoicedFrames > 6) curShift *= 0.90;
             Shift = curShift;
             return;
@@ -750,7 +791,6 @@ public sealed class SingVoice
         if (cfg.Scale == "auto") UpdateAutoKey(midi);
 
         int mask = ActiveMask(out int root);
-        // Find nearest allowed MIDI note
         int baseNote = (int)Math.Round(midi);
         int candMidi = baseNote;
         double bestDist = 1e9;
@@ -762,7 +802,8 @@ public sealed class SingVoice
             if (d < bestDist) { bestDist = d; candMidi = m; }
         }
 
-        // Tight note hysteresis (0.12 st past boundary = 56c in chromatic) avoids jitter without holding wrong notes
+        // Tighter hysteresis when Flex (Humanize) is near 0% for crisp stair-step transitions
+        double hyst = cfg.Humanize < 0.08 ? 0.06 : 0.12;
         if (double.IsNaN(lockedMidi))
         {
             lockedMidi = candMidi;
@@ -774,7 +815,7 @@ public sealed class SingVoice
             int lRel = (((int)Math.Round(lockedMidi) - root) % 12 + 12) % 12;
             bool lockValid = ((mask >> lRel) & 1) != 0;
             double dLock = Math.Abs(midi - lockedMidi);
-            if (!lockValid || dLock > bestDist + 0.12)
+            if (!lockValid || dLock > bestDist + hyst)
             {
                 lockedMidi = candMidi;
                 centerMidi = midi;
@@ -784,18 +825,23 @@ public sealed class SingVoice
 
         noteAge += dt;
 
-        // Sustained-note vibrato preservation: only activates after note onset settles (>120 ms)
-        // so it preserves natural vibrato shimmer without pulling note onsets, slides, or pitch drift off-key.
+        // Flex (Humanize): 0% = dead-flat pitch lock; higher Flex lets natural vibrato & expressive micro-variation through
         centerMidi += (midi - centerMidi) * (1.0 - Math.Exp(-dt / 0.11));
-        double vibGate = Math.Clamp((noteAge - 0.12) / 0.14, 0.0, 1.0);
-        double vib = Math.Clamp(midi - centerMidi, -0.35, 0.35) * vibGate;
-        double wantMidi = lockedMidi + cfg.Humanize * vib;
+        double dev = Math.Clamp(midi - centerMidi, -0.40, 0.40);
+        double vibGate = Math.Clamp((noteAge - 0.10) / 0.14, 0.0, 1.0);
+        double flexDev = dev * (vibGate * 0.70 + 0.30 * cfg.Humanize);
+        double wantMidi = lockedMidi + cfg.Humanize * flexDev;
         double rawShift = Math.Clamp(cfg.Strength * (wantMidi - midi), -4.0, 4.0);
 
-        // Retune speed smoothing with fast initial onset capture so short syllables actually lock into tune
-        if (wasUnvoiced)
+        // Time (RetuneMs, 0..200 ms): 0 ms = instant snap, short = hard robotic, long (150-200 ms) = organic glide
+        if (cfg.RetuneMs <= 0.5)
         {
-            double onsetBlend = Math.Clamp(0.55 + (1.0 - cfg.RetuneMs / 80.0) * 0.45, 0.45, 1.0);
+            curShift = rawShift;
+            wasUnvoiced = false;
+        }
+        else if (wasUnvoiced)
+        {
+            double onsetBlend = Math.Clamp(0.40 + (1.0 - Math.Min(cfg.RetuneMs, 120.0) / 120.0) * 0.60, 0.25, 1.0);
             curShift += (rawShift - curShift) * onsetBlend;
             wasUnvoiced = false;
         }
@@ -807,6 +853,7 @@ public sealed class SingVoice
         }
 
         Shift = curShift;
+        InCents = Math.Clamp((midi - lockedMidi) * 100.0, -50.0, 50.0);
         OutHz = hz * Math.Pow(2.0, curShift / 12.0);
         int nIdx = (((int)Math.Round(lockedMidi)) % 12 + 12) % 12;
         int oct = ((int)Math.Round(lockedMidi) / 12) - 1;
@@ -820,7 +867,7 @@ public sealed class SingVoice
         if (!string.IsNullOrEmpty(arg) && File.Exists(arg))
             c = SingConfig.From(JsonNode.Parse(File.ReadAllText(arg)));
         else
-            c = SingConfig.From(new JsonObject { ["preset"] = string.IsNullOrEmpty(arg) ? "natural" : arg });
+            c = SingConfig.From(new JsonObject { ["preset"] = string.IsNullOrEmpty(arg) ? "snap" : arg });
 
         var x = Wav.ReadMono48(inWav);
         var sv = new SingVoice();
@@ -850,7 +897,7 @@ public sealed class SingVoice
         double errAfter = MeasureCentsError(y, Delay);
         double avgBlockMs = blocks > 0 ? totalMs / blocks : 0;
         double durSec = x.Length / (double)Fs;
-        return $"preset={c.Preset} scale={c.Scale} key={NoteNames[c.Key]} latencyMs={sv.LatencyMs:F1} avgBlockMs={avgBlockMs:F3} cpuPct={avgBlockMs / 10.0 * 100.0:F2}% dur={durSec:F2}s errBeforeCents={errBefore:F1} errAfterCents={errAfter:F1} peakDb={20 * Math.Log10(peak + 1e-9):F1} maxJump={maxJump:F3} nans={nans}";
+        return $"preset={c.Preset} scale={c.Scale} key={NoteNames[c.Key]} detectedKey=\"{sv.DetectedKey}\" latencyMs={sv.LatencyMs:F1} avgBlockMs={avgBlockMs:F3} cpuPct={avgBlockMs / 10.0 * 100.0:F2}% dur={durSec:F2}s errBeforeCents={errBefore:F1} errAfterCents={errAfter:F1} peakDb={20 * Math.Log10(peak + 1e-9):F1} maxJump={maxJump:F3} nans={nans}";
     }
 
     static double MeasureCentsError(float[] sig, int skipSamples)

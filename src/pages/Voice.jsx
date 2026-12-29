@@ -13,9 +13,10 @@ const QUAL = [
 ];
 
 const SING_PRESETS = {
-  natural: { label: 'Natural Studio', sub: 'Smooth, natural pitch correction with warm studio polish', strength: 0.90, retuneMs: 18, humanize: 0.28, reverb: 0.28, polish: 0.85 },
-  pop: { label: 'Pop / Rap Autotune', sub: 'Fast, tight modern pitch lock with crisp vocal presence', strength: 0.98, retuneMs: 4, humanize: 0.03, reverb: 0.34, polish: 0.92 },
-  ballad: { label: 'Lush Ballad', sub: 'Expressive tuning with silky EQ and rich studio reverb', strength: 0.86, retuneMs: 26, humanize: 0.36, reverb: 0.58, polish: 0.85 },
+  snap: { label: 'Studio Snap', sub: 'Hard instant pitch snap in key with bright studio compression & lush reverb', scale: 'auto', strength: 1.0, retuneMs: 12, humanize: 0.0, reverb: 0.62, polish: 0.95 },
+  natural: { label: 'Natural Studio', sub: 'Smooth, natural pitch correction with warm studio polish', scale: 'chromatic', strength: 0.90, retuneMs: 18, humanize: 0.28, reverb: 0.28, polish: 0.85 },
+  pop: { label: 'Pop / Rap Autotune', sub: 'Fast, tight modern pitch lock with crisp vocal presence', scale: 'chromatic', strength: 0.98, retuneMs: 4, humanize: 0.03, reverb: 0.34, polish: 0.92 },
+  ballad: { label: 'Lush Ballad', sub: 'Expressive tuning with silky EQ and rich studio reverb', scale: 'chromatic', strength: 0.86, retuneMs: 26, humanize: 0.36, reverb: 0.58, polish: 0.85 },
 };
 const SING_SCALES = [
   { value: 'chromatic', label: 'Chromatic (any song)' },
@@ -56,7 +57,7 @@ export default function Voice() {
   }, [binding]);
   if (!vs) return <div className="page"><div className="empty-state panel"><Icon.vchange size={36} /><h2>Loading…</h2></div></div>;
   const v = vs.settings; const models = vs.models;
-  const sing = { preset: 'natural', scale: 'chromatic', key: 0, strength: 0.90, retuneMs: 18, humanize: 0.28, reverb: 0.28, polish: 0.85, ...(v.sing || {}) };
+  const sing = { preset: 'snap', scale: 'auto', key: 0, strength: 1.0, retuneMs: 12, humanize: 0.0, reverb: 0.62, polish: 0.95, ...(v.sing || {}) };
   const set = async (p) => {
     setVs({
       ...vs,
@@ -69,8 +70,9 @@ export default function Voice() {
     setVs(await window.bsp.invoke('vc:set', p));
   };
   const setSingPreset = (id) => {
-    const pr = SING_PRESETS[id] || SING_PRESETS.natural;
-    set({ engine: 'sing', sing: { preset: id, strength: pr.strength, retuneMs: pr.retuneMs, humanize: pr.humanize, reverb: pr.reverb, polish: pr.polish } });
+    const pr = SING_PRESETS[id];
+    if (!pr) return;
+    set({ enabled: true, engine: 'sing', bypass: false, sing: { preset: id, scale: pr.scale || sing.scale, strength: pr.strength, retuneMs: pr.retuneMs, humanize: pr.humanize, reverb: pr.reverb, polish: pr.polish } });
   };
   const ch = eng.changer || {};
   const voice = models.voices.find((x) => x.id === v.voice) || models.voices[0];
@@ -147,29 +149,40 @@ export default function Voice() {
       {!isSing && models.baseReady && <Calibrate eng={eng} voices={models.voices} current={v.voice} onApplied={() => window.bsp.invoke('vc:get').then(setVs)} />}
 
       {isSing ? <>
+        <section className="panel vc-tuner-panel">
+          <div className={`vc-tuner-ring${ch.note ? ' active' : ''}`}>
+            <i className="vc-tuner-tick" />
+            {ch.note && <i className="vc-tuner-dot" style={{ transform: `rotate(${Math.max(-55, Math.min(55, (ch.inCents || 0) * 1.1))}deg)` }} />}
+            <div className="vc-tuner-note">{ch.note ? ch.note.replace(/[0-9-]+$/, '') : '—'}</div>
+            <div className="vc-tuner-oct">{ch.note ? `${ch.note} · ${ch.outHz || 0} Hz` : 'Sing to tune'}</div>
+          </div>
+          <div className="vc-tuner-controls">
+            <div className="vc-tuner-keybar">
+              <div className="fx-head"><b>Key & scale</b><span className="fx-tag">{sing.scale === 'chromatic' ? 'Chromatic' : sing.scale === 'auto' ? (ch.detectedKey ? `Auto · ${ch.detectedKey}` : 'Auto · listening…') : `${SING_KEYS[sing.key]?.label || 'C'} ${SING_SCALES.find((s) => s.value === sing.scale)?.label || sing.scale}`}</span></div>
+              <div className="row-gap wrap">
+                <label className="vc-inline-sel">Scale <Select value={sing.scale} options={SING_SCALES} onChange={(val) => set({ sing: { scale: val } })} /></label>
+                {sing.scale !== 'chromatic' && sing.scale !== 'auto' && (
+                  <label className="vc-inline-sel">Key <Select value={String(sing.key ?? 0)} options={SING_KEYS} onChange={(val) => set({ sing: { key: Number(val) } })} /></label>
+                )}
+              </div>
+            </div>
+            <div className="vc-tuner-dials">
+              <label>Time <span>{Math.round(sing.retuneMs)} ms</span><input type="range" min={0} max={200} value={Math.round(sing.retuneMs)} onChange={(e) => set({ sing: { retuneMs: Number(e.target.value) } })} />
+                <span className="range-ends"><i>0 ms (Snap)</i><i>200 ms (Organic)</i></span></label>
+              <label>Flex <span>{Math.round(sing.humanize * 100)}%</span><input type="range" min={0} max={100} value={Math.round(sing.humanize * 100)} onChange={(e) => set({ sing: { humanize: Number(e.target.value) / 100 } })} />
+                <span className="range-ends"><i>0% (Flat lock)</i><i>100% (Organic)</i></span></label>
+            </div>
+          </div>
+        </section>
         <section className="panel vc-grid">
           <div className="fx">
-            <div className="fx-head"><b>Key & scale</b><span className="fx-tag">{sing.scale === 'chromatic' ? 'works on any song' : sing.scale === 'auto' ? (ch.detectedKey || 'listening') : `${SING_KEYS[sing.key]?.label || 'C'} ${sing.scale}`}</span></div>
-            <label>Scale <Select value={sing.scale} options={SING_SCALES} onChange={(val) => set({ sing: { scale: val } })} /></label>
-            {sing.scale !== 'chromatic' && sing.scale !== 'auto' && (
-              <label>Key <Select value={String(sing.key ?? 0)} options={SING_KEYS} onChange={(val) => set({ sing: { key: Number(val) } })} /></label>
-            )}
-            <p className="hint">Chromatic tunes to the nearest semitone so it works on any song without knowing the key. Pick Auto key or a specific key & scale for tighter lock.</p>
-          </div>
-          <div className="fx">
-            <div className="fx-head"><b>Pitch correction</b><span className="fx-tag">{sing.retuneMs <= 12 ? 'hard pop' : sing.retuneMs <= 48 ? 'natural' : 'gentle'}</span></div>
+            <div className="fx-head"><b>Pitch lock & polish</b><span className="fx-tag">EQ · de-ess · auto-level · comp</span></div>
             <label>Correction strength <span>{Math.round(sing.strength * 100)}%</span><input type="range" min={0} max={100} value={Math.round(sing.strength * 100)} onChange={(e) => set({ sing: { strength: Number(e.target.value) / 100 } })} /></label>
-            <label>Retune speed <span>{Math.round(sing.retuneMs)} ms</span><input type="range" min={1} max={120} value={Math.round(sing.retuneMs)} onChange={(e) => set({ sing: { retuneMs: Number(e.target.value) } })} />
-              <span className="range-ends"><i>Instant (Pop)</i><i>Smooth (Natural)</i></span></label>
-            <label>Keep natural vibrato <span>{Math.round(sing.humanize * 100)}%</span><input type="range" min={0} max={100} value={Math.round(sing.humanize * 100)} onChange={(e) => set({ sing: { humanize: Number(e.target.value) / 100 } })} /></label>
-          </div>
-          <div className="fx">
-            <div className="fx-head"><b>Studio vocal polish</b><span className="fx-tag">EQ · de-ess · comp · limiter</span></div>
             <label>Studio polish <span>{Math.round(sing.polish * 100)}%</span><input type="range" min={0} max={100} value={Math.round(sing.polish * 100)} onChange={(e) => set({ sing: { polish: Number(e.target.value) / 100 } })} /></label>
-            <p className="hint">Cuts low-mid mud, adds vocal presence and silky air, tames harsh “s” sounds, evens out quiet and loud notes, and keeps peaks cleanly below clipping.</p>
+            <p className="hint">Cuts mud, boosts presence & silky air, tames harsh “s” sounds, and levels quiet and loud notes cleanly.</p>
           </div>
           <div className="fx">
-            <div className="fx-head"><b>Reverb & space</b><span className="fx-tag">studio plate + subtle delay</span></div>
+            <div className="fx-head"><b>Reverb & space</b><span className="fx-tag">{sing.preset === 'snap' ? 'lush wide plate' : 'studio plate + subtle delay'}</span></div>
             <label>Reverb <span>{Math.round(sing.reverb * 100)}%</span><input type="range" min={0} max={100} value={Math.round(sing.reverb * 100)} onChange={(e) => set({ sing: { reverb: Number(e.target.value) / 100 } })} /></label>
             <p className="hint">Your Mic chain (noise suppression, echo cancel, gate, EQ & compressor) stays active while singing mode is on, so background noise and headset bleed stay suppressed.</p>
           </div>
