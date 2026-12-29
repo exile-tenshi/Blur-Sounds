@@ -80,7 +80,9 @@ function defaults() {
     voiceChanger: {
       enabled: false, engine: 'ai', voice: 'lyra', preset: 'm2f', bypass: false, hotkey: '',
       pitch: 0, autoPitch: true, targetHz: 202, quality: 'balanced', device: 'gpu', f0: 'auto', expressive: 0.4, envMix: 0.7, blendWith: null, blend: 0, natural: true, natBlend: 0.75,
-      dsp: { pitch: 11, formant: 11, targetHz: 191 }, custom: [],
+      dsp: { pitch: 11, formant: 11, targetHz: 191 },
+      sing: { preset: 'natural', scale: 'chromatic', key: 0, strength: 0.78, retuneMs: 42, humanize: 0.38, reverb: 0.32, polish: 0.82 },
+      custom: [],
       presets: [], personal: null, calibration: null, maturity: 0.5, // v2.6.4 voice age: 0 = younger, 1 = mature (always an adult range)
       // v2.5.3 calibrate from my voice
     },

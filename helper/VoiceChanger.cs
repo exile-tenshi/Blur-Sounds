@@ -20,6 +20,7 @@ public sealed class VcConfig
     public bool Natural = true; public double NatBlend = 0.75, NatFormant = double.NaN;
     public double UserHz, RangeScale = 1.0, Adapt, GateDb = double.NaN; public string AdaptPath;
     public double CeilHz; // v2.6.4: soft ceiling for pitch peaks (0 = off). Peaks far above an adult voice read as a child.
+    public SingConfig Sing = new(); // v2.7.0: real-time autotune singing voice
     public static VcConfig From(JsonNode v)
     {
         var c = new VcConfig();
@@ -37,6 +38,7 @@ public sealed class VcConfig
         c.Adapt = Math.Clamp((double?)v["adapt"] ?? 0, 0, 1); c.AdaptPath = (string)v["adaptPath"];
         c.CeilHz = Math.Clamp((double?)v["ceilHz"] ?? 0, 0, 1000);
         c.GateDb = v["gateDb"] is JsonValue gv && gv.TryGetValue<double>(out var gd) ? Math.Clamp(gd, -90, -10) : double.NaN;
+        c.Sing = SingConfig.From(v["sing"], c.UserHz);
         return c;
     }
     public string ModelKey => $"{CvPath}|{F0Path}|{VoicePath}|{Quality}|{Device}|{F0Method}|{AdaptPath}";
@@ -46,8 +48,10 @@ public sealed class VoiceChanger : IDisposable
 {
     public string State = "off", Error, Provider = "", F0Engine = "";
     public double InferMs, InferP95, LatencyMs, InHz, OutHz, ShiftSemis; public int Dropouts;
-    public bool Ready => ai?.Ready == true;
-    VcConfig cfg = new(); AiVoice ai; PsolaVoice dsp; string loadedKey; Task loading;
+    public bool Ready => ai?.Ready == true || sing != null;
+    public bool IsSinging => cfg.Enabled && cfg.Engine == "sing";
+    public bool IsBypassed => cfg.Bypass;
+    VcConfig cfg = new(); AiVoice ai; PsolaVoice dsp; SingVoice sing; string loadedKey; Task loading;
     readonly object l = new(); float bypassGain = 0; // 0 = wet, 1 = dry
     float[] dry = new float[4096]; readonly NoiseGate inGate = new() { HoldMs = 200, ReleaseMs = 150, RangeDb = -40 };
 
@@ -56,7 +60,9 @@ public sealed class VoiceChanger : IDisposable
         lock (l)
         {
             cfg = c;
-            if (!c.Enabled) { ai?.Dispose(); ai = null; dsp = null; loadedKey = null; State = "off"; Error = null; return; }
+            if (!c.Enabled) { ai?.Dispose(); ai = null; dsp = null; sing = null; loadedKey = null; State = "off"; Error = null; return; }
+            if (c.Engine == "sing") { ai?.Dispose(); ai = null; dsp = null; loadedKey = null; sing ??= new SingVoice(); sing.Set(c.Sing); State = "running"; Error = null; Provider = "Studio Autotune (DSP)"; F0Engine = "YIN"; LatencyMs = sing.LatencyMs; return; }
+            sing = null;
             if (c.Engine == "dsp") { ai?.Dispose(); ai = null; loadedKey = null; dsp ??= new PsolaVoice(); dsp.Set(c); State = "running"; Error = null; Provider = "DSP (no model)"; return; }
             dsp = null;
             if (c.ModelKey != loadedKey)
@@ -80,14 +86,19 @@ public sealed class VoiceChanger : IDisposable
     // In place on the capture thread, 48 kHz mono.
     public void Process(float[] mono, int n)
     {
-        AiVoice a; PsolaVoice d; VcConfig c;
-        lock (l) { a = ai; d = dsp; c = cfg; }
-        if (!c.Enabled || (a == null && d == null)) return; // pass-through while loading or on error, so the mic never goes silent
+        AiVoice a; PsolaVoice d; SingVoice s; VcConfig c;
+        lock (l) { a = ai; d = dsp; s = sing; c = cfg; }
+        if (!c.Enabled || (a == null && d == null && s == null)) return; // pass-through while loading or on error, so the mic never goes silent
         if (dry.Length < n) dry = new float[n];
         Array.Copy(mono, dry, n);
-        // v2.6.0: calibrated input gate, so room noise between words is not turned into a voice
-        inGate.Enabled = !double.IsNaN(c.GateDb); if (inGate.Enabled) { inGate.ThresholdDb = c.GateDb; inGate.Process(mono, n); }
-        if (a != null)
+        // v2.6.0: calibrated input gate (skip for singing so soft vocal phrases and tails stay intact)
+        inGate.Enabled = s == null && !double.IsNaN(c.GateDb); if (inGate.Enabled) { inGate.ThresholdDb = c.GateDb; inGate.Process(mono, n); }
+        if (s != null)
+        {
+            s.Set(c.Sing); s.Process(mono, n);
+            LatencyMs = s.LatencyMs; InHz = s.InHz; OutHz = s.OutHz; ShiftSemis = s.Shift; InferMs = s.CpuMs; InferP95 = 0; Dropouts = 0;
+        }
+        else if (a != null)
         {
             a.Set(c); a.Process(mono, n);
             InferMs = a.InferMs; InferP95 = a.InferP95; LatencyMs = a.LatencyMs; Dropouts = a.Dropouts; InHz = a.InHz; OutHz = a.OutHz; ShiftSemis = a.Shift;
@@ -106,10 +117,11 @@ public sealed class VoiceChanger : IDisposable
         ["state"] = State, ["error"] = Error, ["provider"] = Provider, ["f0"] = F0Engine, ["inferMs"] = Math.Round(InferMs, 1), ["inferP95"] = Math.Round(InferP95, 1),
         ["latencyMs"] = Math.Round(LatencyMs), ["dropouts"] = Dropouts, ["inHz"] = Math.Round(InHz), ["outHz"] = Math.Round(OutHz), ["shift"] = Math.Round(ShiftSemis, 1),
         ["bypass"] = cfg.Bypass, ["engine"] = cfg.Engine,
+        ["note"] = sing?.TargetNote, ["detectedKey"] = sing?.DetectedKey,
         ["natural"] = ai != null && cfg.Natural ? new JsonObject { ["now"] = ai.Nat.Now, ["laughs"] = ai.Nat.Laughs, ["noises"] = ai.Nat.Noises } : null,
     };
 
-    public void Dispose() { lock (l) { ai?.Dispose(); ai = null; dsp = null; } }
+    public void Dispose() { lock (l) { ai?.Dispose(); ai = null; dsp = null; sing = null; } }
 
     // ---------------- offline / timing test: --vctest in.wav out.wav settings.json [realtime] ----------------
     public static string Test(string inWav, string outWav, string settingsJson, bool realtime)

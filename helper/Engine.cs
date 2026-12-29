@@ -379,13 +379,16 @@ public sealed class Engine
     void MicChain(float[] mono, int n)
     {
         bool on = chainOn && !bypass;
+        // v2.7.0: when autotune singing mode is active (and not A/B bypassed), skip speech NS/AEC/gate and speech EQ/comp
+        // because speech noise suppressors mangle sustained sung notes and double-compressing pumps the studio reverb.
+        bool singActive = changerOn && changer.IsSinging && !changer.IsBypassed;
         if (calIn != null) CalWrite(calRaw, mono, n, false);
         // HPF -> echo cancel -> DeepFilterNet/RNNoise, then the voice gate (much easier once the noise floor is gone)
-        if (on) { try { vc.Process(mono, n); } catch (Exception e) { Err("voice chain", e); } gate.Process(mono, n); }
+        if (on && !singActive) { try { vc.Process(mono, n); } catch (Exception e) { Err("voice chain", e); } gate.Process(mono, n); }
         if (calIn != null) CalWrite(calIn, mono, n, true);
         // v2.5.0: voice changer works on the cleaned-up voice, before EQ/compressor shape the final sound
         if (changerOn) { try { changer.Process(mono, n); } catch (Exception e) { Err("voice changer", e); } }
-        if (on) { micEq.Process(mono, n, 1); comp.Process(mono, n); }
+        if (on && !singActive) { micEq.Process(mono, n, 1); comp.Process(mono, n); }
     }
 
     // v2.4.2 EQ check: tones through the real mic-chain code (configured from the same JSON the app sends) and through a

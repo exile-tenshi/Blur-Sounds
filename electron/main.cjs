@@ -1090,7 +1090,19 @@ function maturityHz(r, gender, m) { const [y, o] = adultRange(r, gender); return
 const ceilFor = (hz, gender) => Math.round(hz * (gender === 'male' ? 1.6 : 1.45));
 function vcEngineConfig() {
   const v = VC(); if (!v || !v.enabled) return { enabled: false };
-  if (v.engine === 'dsp') { const g = v.preset === 'f2m' ? 'male' : 'female'; return { enabled: true, engine: 'dsp', bypass: !!v.bypass, pitch: v.autoPitch ? (v.pitch || 0) : v.dsp.pitch, autoPitch: !!v.autoPitch, targetHz: v.autoPitch ? maturityHz(null, g, v.maturity) : v.dsp.targetHz, formant: g === 'female' ? Math.min(14, v.dsp.formant) : Math.max(-18, v.dsp.formant), ...vcPersonal(v) }; } // v2.6.4: adult pitch + formant caps // auto pitch: the shift comes from the target, the slider is a fine-tune
+  if (v.engine === 'sing') {
+    const s = v.sing || {};
+    return {
+      enabled: true, engine: 'sing', bypass: !!v.bypass,
+      sing: {
+        preset: s.preset || 'natural', scale: s.scale || 'chromatic', key: Number.isFinite(s.key) ? s.key : 0,
+        strength: s.strength ?? 0.78, retuneMs: s.retuneMs ?? 42, humanize: s.humanize ?? 0.38,
+        reverb: s.reverb ?? 0.32, polish: s.polish ?? 0.82,
+      },
+      ...vcPersonal(v),
+    };
+  }
+    if (v.engine === 'dsp') { const g = v.preset === 'f2m' ? 'male' : 'female'; return { enabled: true, engine: 'dsp', bypass: !!v.bypass, pitch: v.autoPitch ? (v.pitch || 0) : v.dsp.pitch, autoPitch: !!v.autoPitch, targetHz: v.autoPitch ? maturityHz(null, g, v.maturity) : v.dsp.targetHz, formant: g === 'female' ? Math.min(14, v.dsp.formant) : Math.max(-18, v.dsp.formant), ...vcPersonal(v) }; } // v2.6.4: adult pitch + formant caps // auto pitch: the shift comes from the target, the slider is a fine-tune
   const r = vmodels.resolve(v.voice, v.custom); const p = vmodels.paths();
   if (!r || vmodels.need(v.voice, v.custom).length || !fs.existsSync(r.modelPath)) return { enabled: false }; // models not downloaded yet: mic stays untouched
   const r2 = v.blendWith ? vmodels.resolve(v.blendWith, v.custom) : null;
@@ -1118,7 +1130,7 @@ function vcState() { const v = VC(); return { settings: v, models: vmodels.statu
 let vcHotkeyError = null;
 function vcPatch(p) {
   const v = VC();
-  for (const k of Object.keys(p || {})) { if (k === 'dsp') v.dsp = { ...v.dsp, ...p.dsp }; else v[k] = p[k]; }
+  for (const k of Object.keys(p || {})) { if (k === 'dsp') v.dsp = { ...v.dsp, ...p.dsp }; else if (k === 'sing') v.sing = { ...(v.sing || {}), ...p.sing }; else v[k] = p[k]; }
   if (p && p.voice && !('targetHz' in p)) { const r = vmodels.resolve(p.voice, v.custom); if (r) { v.targetHz = r.targetHz; if (r.tuned && !('expressive' in p)) { v.expressive = r.tuned.expressive; v.envMix = r.tuned.envMix; } } }
   store.saveSoon(); pushEngine(); if (p && 'hotkey' in p) registerHotkeys(); send('vc:state', vcState()); return vcState();
 }
